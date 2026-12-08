@@ -176,7 +176,6 @@ def test_finished_worktrees_are_kept_seven_days():
 def test_a_gc_pass_stops_at_its_time_budget_and_the_next_pass_continues(ilk, monkeypatch):
     # Oct 25: one pass removing many large worktrees kept the supervisor from ticking for 3+ min
     # (bound 180 s), so health would have restarted it mid-removal.
-    import time
     from ilk2 import gitops, supervisor
     ilk.make_repo()
     ilk.project()
@@ -190,12 +189,20 @@ def test_a_gc_pass_stops_at_its_time_budget_and_the_next_pass_continues(ilk, mon
         c.execute("UPDATE transitions SET at = at - ? WHERE entity = 'batches'", (bounds_keep() + 60,))
     real = gitops.remove_worktree
 
+    # Virtual seconds preserve the 4:3 budget/removal ratio without making real
+    # Git inventory compete for a fragile 100 ms wall-clock margin. The real
+    # deadline/child termination contract is covered in test_gc_deadline.py.
+    # registrations() also passes remaining virtual seconds to real Git as a
+    # subprocess timeout: keep these values large enough for 10-40s of real I/O.
+    now = [0.0]
+    monkeypatch.setattr(supervisor.clock, "mono", lambda: now[0])
+
     def slow(repo, path):
-        time.sleep(0.3)
+        now[0] += 30.0
         real(repo, path)
         return Finished()
     monkeypatch.setattr(gitops, "start_remove_worktree", slow)
-    monkeypatch.setattr(supervisor, "GC_PASS_BUDGET", 0.4)
+    monkeypatch.setattr(supervisor, "GC_PASS_BUDGET", 40.0)
     sp = supervisor.Supervisor(ilk.s, load_check=False)
     first = sp.gc_worktrees()
     assert 1 <= len(first) < 3
