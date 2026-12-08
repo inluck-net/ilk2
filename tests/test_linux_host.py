@@ -272,6 +272,30 @@ def test_live_processes_in_finds_a_child_in_the_root(tmp_path):
         p.kill()
 
 
+def test_an_unreaped_zombie_is_not_the_same_process_on_linux(linux, monkeypatch, tmp_path):
+    from ilk2 import procs
+    (tmp_path / "77").mkdir()
+    (tmp_path / "77" / "stat").write_text("77 (python3 (x)) Z 1 77 77 0 -1")  # ')' in comm
+    monkeypatch.setattr(procs, "PROC", tmp_path)
+    _no_subprocess(procs, monkeypatch)
+    assert procs.start_time(77) is None
+    assert not procs.is_same_process(77, "Tue Dec  8 20:09:24 2026")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="live Linux check")
+def test_live_a_zombie_child_reads_as_gone():
+    from ilk2 import procs
+    p = subprocess.Popen(["true"])
+    started = None
+    for _ in range(50):  # until it has exited, unreaped (we do not wait() yet)
+        if open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z":
+            break
+        started = started or procs.start_time(p.pid)
+        time.sleep(0.05)
+    assert procs.start_time(p.pid) is None
+    p.wait()
+
+
 # -- live, on a real Linux host only ---------------------------------------------------------
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="live Linux check")

@@ -32,9 +32,21 @@ def process_table() -> list[tuple[int, int, int, str]]:
 
 def start_time(pid: int) -> str | None:
     """The process's start time as ps reports it; None if it is gone."""
+    if sys.platform.startswith("linux") and _linux_zombie(pid):
+        # Linux keeps an unreaped zombie in ps until its new parent (a subreaper) reaps it,
+        # which is asynchronous; process_table already leaves zombies out (test_s11).
+        return None
     out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
     s = out.stdout.strip()
     return s or None
+
+
+def _linux_zombie(pid: int) -> bool:
+    try:
+        stat = (PROC / str(pid) / "stat").read_text()
+    except OSError:
+        return False  # gone (ps then says so too) or unreadable: ps decides
+    return stat.rsplit(")", 1)[-1].split()[:1] == ["Z"]
 
 
 def is_same_process(pid: int | None, recorded_start: str | None) -> bool:
