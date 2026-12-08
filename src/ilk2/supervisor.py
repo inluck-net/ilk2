@@ -79,6 +79,144 @@ def start_remove_dir(path: Path) -> subprocess.Popen:
                             stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+class _GcPassExpired(Exception):
+    """No useful removal budget remains in this hourly pass."""
+
+
+class _GcUnavailable(Exception):
+    """An inventory or an owned cleanup path cannot be proved."""
+
+
+def _gc_path_key(path: Path) -> Path:
+    absolute = Path(os.path.abspath(path))
+    return Path(os.path.realpath(absolute.parent)) / absolute.name
+
+
+class _GcPass:
+    """One pass's inventory, sharing the supervisor's existing removal owner."""
+
+    def __init__(self, supervisor, seconds: float):
+        self.supervisor = supervisor
+        self.end = clock.mono() + seconds
+        self.expired = False
+        self._registered: dict[Path, set[Path]] = {}
+        self._unavailable: set[Path] = set()
+        self.deferred: set[tuple[Path, str, str]] = set()
+        self.batch_id = ""
+        saved = supervisor.s.one("SELECT value FROM meta WHERE key = 'gc-last-item'")
+        try:
+            self.cursor = json.loads(saved["value"]) if saved else {}
+            if not isinstance(self.cursor, dict):
+                self.cursor = {}
+        except (ValueError, TypeError):
+            self.cursor = {}
+
+    def ordered(self, items, key):
+        items = list(items)
+        previous = self.cursor.get(key)
+        for i, item in enumerate(items):
+            value = item["id"] if key == "batch" else str(
+                _gc_path_key(item[0] if isinstance(item, tuple) else item))
+            if value == previous:
+                return items[i + 1:] + items[:i + 1]
+        return items
+
+    def start_item(self, root: Path) -> None:
+        # A timed-out first item must not starve every later item forever.
+        # Persist before starting, so a supervisor restart retains fairness.
+        with self.supervisor.s.tx() as c:
+            c.execute("INSERT INTO meta(key, value) VALUES ('gc-last-item', ?) "
+                      "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                      (json.dumps({"batch": self.batch_id, "path": str(_gc_path_key(root))}),))
+
+    def remaining(self) -> float:
+        left = self.end - clock.mono()
+        if self.expired or left <= 0:
+            self.expired = True
+            raise _GcPassExpired
+        return left
+
+    def remove_worktree(self, repo: Path, root: Path) -> bool:
+        self.remaining()
+        self.start_item(root)
+        try:
+            self.supervisor.remove(lambda: gitops.start_remove_worktree(repo, root),
+                                   deadline=self.end)
+        except _GcPassExpired:
+            self.expired = True
+            raise
+        removed = not root.exists()
+        if removed and _gc_path_key(repo) in self._registered:
+            # The directory can disappear before Git removes its registration.
+            # Re-read rather than assuming a successful child from absent files.
+            self._registered.pop(_gc_path_key(repo))
+        return removed
+
+    def registrations(self, repo: Path) -> set[Path]:
+        key = _gc_path_key(repo)
+        if key in self._unavailable:
+            raise _GcUnavailable("worktree-list")
+        if key not in self._registered:
+            self.remaining()
+            try:
+                raw = gitops.git(repo, "worktree", "list", "--porcelain", "-z",
+                                 timeout=self.remaining())
+            except subprocess.TimeoutExpired:
+                self.expired = True
+                # An inventory can consume a pass before any removal starts.
+                # Rotate beyond this batch next time instead of starving the
+                # next project's readable repository after every restart.
+                self.start_item(repo)
+                raise _GcPassExpired from None
+            except (gitops.GitError, OSError):
+                self._unavailable.add(key)
+                raise _GcUnavailable("worktree-list") from None
+            self._registered[key] = {
+                _gc_path_key(Path(entry[len("worktree "):]))
+                for entry in raw.split("\0") if entry.startswith("worktree ")
+            }
+        return self._registered[key]
+
+    def registered(self, repo: Path, root: Path) -> bool:
+        return _gc_path_key(root) in self.registrations(repo)
+
+    def diag_entries(self, repo: Path, diag: Path) -> set[Path]:
+        owner = _gc_path_key(diag)
+        return {p for p in self.registrations(repo) if p.parent == owner}
+
+    def clear_registration(self, repo: Path, root: Path) -> bool:
+        if self.registered(repo, root):
+            if root.exists() or root.is_symlink():
+                return False
+            self.remove_worktree(repo, root)
+            return not self.registered(repo, root)
+        return True
+
+    def rmtree(self, roots: list[tuple[Path, Path]]) -> None:
+        for root, owner in self.ordered(roots, "path"):
+            if not root.is_absolute() or ".." in root.parts:
+                raise _GcUnavailable("cleanup-path")
+            absolute, base = Path(os.path.abspath(root)), Path(os.path.abspath(owner))
+            try:
+                relative = absolute.relative_to(base)
+            except ValueError:
+                raise _GcUnavailable("cleanup-path") from None
+            component = base
+            if component.is_symlink():
+                raise _GcUnavailable("cleanup-symlink")
+            for part in relative.parts:
+                component /= part
+                if component.is_symlink():
+                    raise _GcUnavailable("cleanup-symlink")
+            self.remaining()
+            self.start_item(root)
+            try:
+                self.supervisor.remove(lambda: start_remove_dir(root), deadline=self.end)
+            except _GcPassExpired:
+                self.expired = True
+                raise
+
+
 class Supervisor:
     def __init__(self, s: Store, b: bounds.Bounds | None = None, drive_cmd: list[str] | None = None,
                  host_budget: int = HOST_BUDGET, load_check: bool = True):
@@ -166,26 +304,37 @@ class Supervisor:
                       (clock.wall(), clock.mono()))
 
 
-    def remove(self, start) -> None:
+    def remove(self, start, *, deadline: float | None = None) -> None:
         """Run one removal of the hourly pass as a child and wait for it, re-stamping the tick
         while it runs, and stop it once it has run for GC_REMOVE_CAP. What it deleted stays
         deleted, and the next pass finds what is left: a `git worktree remove` that is killed
         leaves the tree registered, and a tmp dir `rm` did not finish is globbed again. I4
         holds as for any other child: this supervisor started it and is the one that ends it,
         by its own process group, sweeping nothing."""
+        # An explicit pass deadline raises only after the child group is
+        # terminated and reaped. Callers without one keep the item-cap path.
+        if deadline is not None and clock.mono() >= deadline:
+            raise _GcPassExpired
         child = start()
         begun = clock.mono()
         while child.poll() is None:
             self.heartbeat()
-            if clock.mono() - begun >= GC_REMOVE_CAP:
+            pass_expired = deadline is not None and clock.mono() >= deadline
+            if pass_expired or clock.mono() - begun >= GC_REMOVE_CAP:
                 procs.terminate_group(child.pid, reap=self.heartbeat,
                                       term_grace_s=self.b.term_grace, kill_grace_s=self.b.kill_grace)
                 child.poll()  # reaped now that it is dead; a survivor of SIGKILL is not waited on
+                if pass_expired:
+                    raise _GcPassExpired
                 break
             try:
-                child.wait(timeout=GC_HEARTBEAT_S)  # over as soon as a quick removal is
+                wait = GC_HEARTBEAT_S
+                if deadline is not None:
+                    wait = min(wait, max(0.001, deadline - clock.mono()))
+                child.wait(timeout=wait)  # over as soon as a quick removal is
             except subprocess.TimeoutExpired:
                 pass
+
 
 
     RSI_EVERY_S = 30 * 60  # judgment call: candidates change slowly; wrong if reviews idle on it
@@ -591,60 +740,135 @@ class Supervisor:
         """Remove what a finished (shipped or cancelled) batch left on disk.
         - Its diag worktrees at the first pass after it ends with no live run: they are probe
           caches, and only ship removed them, so a cancelled batch kept them for the whole
-          window (the diagnostic-cache incident, Oct 25: "Detached HEAD" entries piling up in Orca).
+          window (the diagnostic-cache cleanup incident, Oct 25).
         - Its ilk2-made worktree (the branch stays) and its runs' temp dirs (logs stay) after
           worktrees_keep, never while its delivery is open (docs/10: the deliverer is handed
           the execution root), while a consumer holds or is fenced on its root lease (Codex
           review, Oct 25), or while another unfinished batch uses the root."""
-        now, out, start = clock.wall(), [], clock.mono()
-        for b in self.s.all(
+        out: list[str] = []
+        started = clock.mono()
+        budget = _GcPass(self, GC_PASS_BUDGET)
+        try:
+            self._gc_worktrees(budget, out)
+        except _GcPassExpired:
+            self.s.event("worktrees.gc-deferred", {"reason": "pass-budget",
+                                                 "budget_s": GC_PASS_BUDGET})
+        finally:
+            self.s.event("worktrees.gc-pass", {
+                "elapsed_s": clock.mono() - started,
+                "completed_batches": len(out), "budget_s": GC_PASS_BUDGET,
+                "deferred": budget.expired,
+            })
+        return out
+
+
+    def _gc_worktrees(self, budget: _GcPass, out: list[str]) -> None:
+        now = clock.wall()
+        candidates = self.s.all(
                 "SELECT b.*, p.repo_root, (SELECT MAX(t.at) FROM transitions t WHERE t.entity = "
                 "'batches' AND t.entity_id = b.id AND t.to_state IN ('shipped', 'cancelled')) AS "
                 "ended FROM batches b JOIN projects p ON p.id = b.project_id WHERE b.status IN "
-                "('shipped', 'cancelled')"):
+                "('shipped', 'cancelled') ORDER BY b.id")
+        for b in budget.ordered(candidates, "batch"):
             if not b["ended"]:
                 continue
-            if clock.mono() - start >= GC_PASS_BUDGET:
-                break  # the rest next pass: a tick must not stall on large removals (Oct 25)
-            did = False
-            diag = paths.diag(b["id"])
-            if diag.exists() and not self.s.one(
-                    "SELECT 1 FROM runs WHERE batch_id = ? AND status != 'ended'", b["id"]):
-                for w in diag.iterdir():
-                    self.remove(lambda: gitops.start_remove_worktree(Path(b["repo_root"]), w))
-                # the dir itself the same way: a worktree removal stopped at the cap leaves
-                # its remains here, and an in-process rmtree would finish them uncapped
-                self.remove(lambda: start_remove_dir(diag))
-                did = True
-            if now - b["ended"] >= self.b.worktrees_keep and not self.s.one(
-                    "SELECT 1 FROM deliveries WHERE id = ? AND status IN ('owed', 'claimed', "
-                    "'failed')", b["id"]) and not self.s.one(
-                    "SELECT 1 FROM batches WHERE execution_root = ? AND status NOT IN "
-                    "('shipped', 'cancelled')", b["execution_root"]) and not self.s.one(
-                    # a consumer (or a fenced, expired one) may still recover from the root
-                    "SELECT 1 FROM root_leases WHERE root = ? AND holder NOT IN ('released', "
-                    "'reclaimed')",
-                    b["execution_root"]):
-                root = Path(b["execution_root"])
-                if root.parent == paths.worktrees() and root.exists():
-                    # Claimed first, so a consumer cannot acquire it mid-removal; a root with
-                    # no lease row was never leasable.
-                    claim = lease.gc_claim(self.s, str(root)) if lease.get(self.s, str(root)) else 0
-                    if claim is not None:
-                        try:
-                            self.remove(lambda: gitops.start_remove_worktree(
-                                Path(b["repo_root"]), root))
-                        finally:  # still there, by failure or exception: give it back
-                            if root.exists() and claim:
-                                lease.gc_unclaim(self.s, str(root), claim)
-                        did = not root.exists()
-                for r in self.s.all("SELECT id FROM runs WHERE batch_id = ?", b["id"]):
-                    for tmp in paths.run_dir(r["id"]).glob("a-*/tmp"):
-                        self.remove(lambda: start_remove_dir(tmp))  # looked up at call time
-                        did = True
-            if did:
+            budget.remaining()
+            budget.batch_id = b["id"]
+            self._gc_batch(b, budget, out, now)
+
+
+    def _gc_stage(self, b, budget: _GcPass, stage: str, operation) -> bool:
+        try:
+            return operation()
+        except _GcUnavailable as exc:
+            key = (_gc_path_key(Path(b["repo_root"])), stage, str(exc))
+            if key not in budget.deferred:
+                budget.deferred.add(key)
+                self.s.event("worktrees.gc-deferred", {"reason": str(exc), "stage": stage},
+                             batch_id=b["id"])
+            return False
+
+
+    def _gc_batch(self, b, budget: _GcPass, out: list[str], now: float) -> None:
+        budget.remaining()
+        did = self._gc_stage(b, budget, "diag", lambda: self._gc_diag(b, budget))
+        if now - b["ended"] >= self.b.worktrees_keep and not self.s.one(
+                "SELECT 1 FROM deliveries WHERE id = ? AND status IN ('owed', 'claimed', "
+                "'failed')", b["id"]) and not self.s.one(
+                "SELECT 1 FROM batches WHERE execution_root = ? AND status NOT IN "
+                "('shipped', 'cancelled')", b["execution_root"]) and not self.s.one(
+                "SELECT 1 FROM root_leases WHERE root = ? AND holder NOT IN ('released', "
+                "'reclaimed')", b["execution_root"]):
+            root_done = self._gc_stage(b, budget, "root", lambda: self._gc_root(b, budget))
+            did = root_done or did
+            if did and b["id"] not in out:
                 out.append(b["id"])
-        return out
+            tmp_roots: list[tuple[Path, Path]] = []
+            for r in self.s.all("SELECT id FROM runs WHERE batch_id = ?", b["id"]):
+                run_dir = paths.run_dir(r["id"])
+                tmp_roots.extend((tmp, run_dir) for tmp in run_dir.glob("a-*/tmp"))
+            if tmp_roots:
+                def clear_tmp():
+                    budget.rmtree(tmp_roots)
+                    return not any(tmp.exists() for tmp, _owner in tmp_roots)
+                did = self._gc_stage(b, budget, "tmp", clear_tmp) or did
+        if did and b["id"] not in out:
+            out.append(b["id"])
+
+
+    def _gc_diag(self, b, budget: _GcPass) -> bool:
+        repo = Path(b["repo_root"])
+        diag = paths.diag(b["id"])
+        if not diag.is_symlink() and not self.s.one(
+                "SELECT 1 FROM runs WHERE batch_id = ? AND status != 'ended'", b["id"]):
+            present = diag.exists()
+            # A previous pass may have removed the directory before its Git
+            # registration. Only exact children of this batch's own diag qualify.
+            entries = budget.diag_entries(repo, diag)
+            if present:
+                entries.update(_gc_path_key(w) for w in diag.iterdir() if not w.is_symlink())
+                for w in budget.ordered(sorted(entries), "path"):
+                    if not w.is_symlink():
+                        budget.remove_worktree(repo, w)
+                budget.rmtree([(diag, paths.diag(b["id"]))])
+            if not diag.exists():
+                complete = all(budget.clear_registration(repo, w) for w in sorted(entries))
+                return bool(present or entries) and complete
+        return False
+
+
+    def _gc_root(self, b, budget: _GcPass) -> bool:
+        repo = Path(b["repo_root"])
+        root = Path(b["execution_root"])
+        if root.parent != paths.worktrees() or root.is_symlink():
+            return False
+        # An unreadable repository defers its root, but not independent tmp
+        # cleanup. Registration is also the ownership proof for legacy roots.
+        registered = budget.registered(repo, root)
+        if not root.exists() and not registered:
+            return False
+        budget.remaining()
+        old_lease = lease.get(self.s, str(root))
+        claim = lease.gc_claim(self.s, str(root)) if old_lease else 0
+        if claim is None:
+            return False
+        keep_claim = False
+        try:
+            if claim == 0 and not (root / ".git").exists() and not registered:
+                raise _GcUnavailable("unknown-legacy")
+            removed = budget.remove_worktree(repo, root)
+            if root.exists() and not removed and not (root / ".git").exists():
+                # A reclaimed lease alone is not evidence of partial removal:
+                # an intact .git still needs the ordinary failure/unclaim path.
+                keep_claim = True
+                budget.rmtree([(root, paths.worktrees())])
+            if not root.exists():
+                return budget.clear_registration(repo, root)
+            return False
+        finally:
+            if root.exists() and claim and not budget.expired and not keep_claim:
+                lease.gc_unclaim(self.s, str(root), claim)
+
 
 
     def reload_host_config(self) -> None:

@@ -27,14 +27,16 @@ class GitError(RuntimeError):
 NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
 
 
-def git(root: Path, *args: str, env: dict | None = None, check: bool = True) -> str:
+def git(root: Path, *args: str, env: dict | None = None, check: bool = True,
+        timeout: float | None = None) -> str:
     e = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
     e.update(env or {})
     p = subprocess.run(["git", *NO_HOOKS, "-C", str(root), *args], capture_output=True, text=True,
-                       env=e)
+                       env=e, **({"timeout": timeout} if timeout is not None else {}))
     if check and p.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {p.stderr.strip()[:500]}")
     return p.stdout.strip()
+
 
 
 def head(root: Path) -> str:
