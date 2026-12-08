@@ -134,9 +134,15 @@ def doctor() -> int:
     ok = True
     cur = release.current()
     print(f"release: {os.path.realpath(cur) if cur.exists() else 'none installed'}")
-    for label in (release.SUPERVISOR, release.HEALTH):
-        r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True)
-        print(f"launchd {label}: {'loaded' if r.returncode == 0 else 'not loaded'}")
+    if release.on_linux():
+        for unit in (release.SUPERVISOR_UNIT, release.HEALTH_TIMER):
+            r = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True,
+                               text=True)
+            print(f"systemd {unit}: {r.stdout.strip() or 'unknown'}")
+    else:
+        for label in (release.SUPERVISOR, release.HEALTH):
+            r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True)
+            print(f"launchd {label}: {'loaded' if r.returncode == 0 else 'not loaded'}")
     row = s.one("SELECT * FROM supervisor WHERE id = 1")
     if row and row["tick_wall"]:
         age = clock.wall() - row["tick_wall"]

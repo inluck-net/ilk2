@@ -18,6 +18,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -26,6 +27,17 @@ from . import __version__, clock, paths
 SUPERVISOR = "net.inluck.ilk2.supervisor"
 HEALTH = "net.inluck.ilk2.health"
 AGENTS = Path.home() / "Library" / "LaunchAgents"
+# Linux (fleet c on WSL2, Chad Dec 8): systemd user units are the launchd jobs' twins.
+# The supervisor service restarts always (KeepAlive); the health service runs from a 60 s timer
+# (StartInterval 60). `loginctl enable-linger` keeps them running with no login session.
+SUPERVISOR_UNIT = "ilk2-supervisor.service"
+HEALTH_UNIT = "ilk2-health.service"
+HEALTH_TIMER = "ilk2-health.timer"
+UNITS = Path.home() / ".config" / "systemd" / "user"
+
+
+def on_linux() -> bool:
+    return sys.platform.startswith("linux")
 
 
 def releases() -> Path:
@@ -146,6 +158,37 @@ def plist(label: str, args: list[str], keepalive: bool) -> dict:
     return d
 
 
+def units(py: str) -> dict[str, str]:
+    """The systemd user units for the supervisor and the health job, by file name."""
+    env = [f"Environment=PATH={launchd_path()}"]
+    if os.environ.get("ILK2_HOME"):
+        env.append(f"Environment=ILK2_HOME={os.environ['ILK2_HOME']}")
+    log = paths.logs()
+
+    def service(desc: str, cmd: str, name: str, extra: list[str]) -> str:
+        return "\n".join([
+            "[Unit]", f"Description={desc}", "", "[Service]", f"ExecStart={py} -m ilk2 {cmd}",
+            f"WorkingDirectory={Path.home()}", *env, *extra,
+            f"StandardOutput=append:{log / f'{name}.log'}",
+            f"StandardError=append:{log / f'{name}.log'}", ""])
+
+    return {
+        SUPERVISOR_UNIT: service("ilk2 supervisor (launchd twin: KeepAlive)", "supervise",
+                                 "supervisor", ["Restart=always", "RestartSec=10"])
+        + "\n[Install]\nWantedBy=default.target\n",
+        HEALTH_UNIT: service("ilk2 health job", "health", "health", ["Type=oneshot"]),
+        HEALTH_TIMER: "\n".join(["[Unit]", "Description=ilk2 health job every 60 s (launchd twin: "
+                                 "StartInterval 60)", "", "[Timer]", "OnBootSec=60",
+                                 "OnUnitActiveSec=60", "AccuracySec=5", "", "[Install]",
+                                 "WantedBy=timers.target", ""]),
+    }
+
+
+def _systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True,
+                          check=check)
+
+
 def install(version: str, load: bool = True) -> dict:
     rel = releases() / version
     if not (rel / "manifest.json").exists():
@@ -157,6 +200,8 @@ def install(version: str, load: bool = True) -> dict:
     tmp.symlink_to(rel)
     os.replace(tmp, link)  # atomic swap
     py = str(link / "venv" / "bin" / "python")
+    if on_linux():
+        return _install_units(rel, py, load)
     AGENTS.mkdir(parents=True, exist_ok=True)
     out = {"current": str(rel), "agents": []}
     for label, args, keep in ((SUPERVISOR, [py, "-m", "ilk2", "supervise"], True),
@@ -170,6 +215,23 @@ def install(version: str, load: bool = True) -> dict:
                                     capture_output=True).returncode == 0
             if not loaded:
                 subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(p)], check=True)
+    return out
+
+
+def _install_units(rel: Path, py: str, load: bool) -> dict:
+    """Linux: write the units; with load, enable and start them. Like `launchctl bootstrap` on a
+    loaded job, `enable --now` leaves a running supervisor alone: an upgrade's drain makes it
+    exit, and Restart=always starts it again from the new `current`."""
+    UNITS.mkdir(parents=True, exist_ok=True)
+    paths.logs().mkdir(parents=True, exist_ok=True)
+    out = {"current": str(rel), "agents": []}
+    for name, text in units(py).items():
+        p = UNITS / name
+        p.write_text(text)
+        out["agents"].append(str(p))
+    if load:
+        _systemctl("daemon-reload")
+        _systemctl("enable", "--now", SUPERVISOR_UNIT, HEALTH_TIMER)
     return out
 
 
@@ -213,6 +275,12 @@ def upgrade(version: str) -> dict:
 
 
 def uninstall() -> None:
+    if on_linux():
+        _systemctl("disable", "--now", SUPERVISOR_UNIT, HEALTH_TIMER, check=False)
+        for name in (SUPERVISOR_UNIT, HEALTH_UNIT, HEALTH_TIMER):
+            (UNITS / name).unlink(missing_ok=True)
+        _systemctl("daemon-reload", check=False)
+        return
     uid = os.getuid()
     for label in (SUPERVISOR, HEALTH):
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)

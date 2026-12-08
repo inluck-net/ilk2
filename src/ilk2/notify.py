@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 
 from . import batches, bounds, clock, paths
 from .store import Store
@@ -26,7 +27,8 @@ def _log(text: str) -> None:
 
 
 def _macos(title: str, text: str) -> None:
-    if os.environ.get("ILK2_NOTIFY") == "log":
+    # No desktop notifier off macOS (a WSL host has no GUI session): log, as ILK2_NOTIFY=log does.
+    if os.environ.get("ILK2_NOTIFY") == "log" or sys.platform != "darwin":
         _log(f"[macos] {title}: {text}")
         return
     script = f"display notification {json.dumps(text[:200])} with title {json.dumps(title)}"

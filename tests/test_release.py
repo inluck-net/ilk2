@@ -42,6 +42,7 @@ def test_driver_stops_at_step_boundary_when_draining(ilk):
 
 def test_build_and_install_without_launchd(ilk, monkeypatch, tmp_path):
     monkeypatch.setattr(release, "AGENTS", tmp_path / "agents")
+    monkeypatch.setattr(release, "on_linux", lambda: False)  # the plist branch; Linux: test_linux_host
     dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--", "src"],
                            capture_output=True, text=True).stdout.strip()
     if dirty:  # a release is built from a commit; skip while src/ has uncommitted edits

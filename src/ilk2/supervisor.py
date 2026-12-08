@@ -29,7 +29,14 @@ FREE_MEM_MIN = 2 * 1024 ** 3
 ACTIVE_RUN = ("starting", "running")
 
 
+PROC_MEMINFO = Path("/proc/meminfo")
+
+
 def free_memory() -> int:
+    """Bytes a new run can use without swapping. macOS: vm_stat free + inactive + speculative
+    pages. Linux: MemAvailable, the kernel's own estimate of the same thing."""
+    if sys.platform.startswith("linux"):
+        return linux_mem_available(PROC_MEMINFO.read_text())
     out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
     page = 16384
     pages = 0
@@ -40,6 +47,15 @@ def free_memory() -> int:
             if line.startswith(key):
                 pages += int(line.split(":")[1].strip().rstrip("."))
     return pages * page
+
+
+def linux_mem_available(meminfo: str) -> int:
+    """`MemAvailable: N kB` from /proc/meminfo, in bytes. A missing line raises rather than
+    reading as 0 (which would refuse every run) or as plenty (which would admit blind)."""
+    for line in meminfo.splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError("/proc/meminfo has no MemAvailable line")
 
 
 class Supervisor:
