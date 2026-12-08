@@ -174,6 +174,18 @@ def project_config(s: Store, project_id: str) -> ProjectConfig:
     return ProjectConfig.from_json(s.get("projects", project_id)["config"])
 
 
+def resolve_project_base(repo: Path, default_branch: str, explicit_base: str | None = None) -> str | None:
+    """Resolve an explicit revision unchanged, or the project's local/tracking branch.
+
+    A clone may retain its old checkout while only origin carries the replacement
+    default. Read those refs without fetching, creating a branch or moving a tree.
+    """
+    if explicit_base:
+        return gitops.rev(repo, explicit_base)
+    return (gitops.rev(repo, f"refs/heads/{default_branch}")
+            or gitops.rev(repo, f"refs/remotes/origin/{default_branch}"))
+
+
 def resolve_scripts(spec: plans.BatchSpec, repo: Path, commit: str) -> None:
     """Resolve package-script gates to their runner, reading package.json at the base (§2.5.1)."""
     from .gates import vitest
@@ -382,13 +394,13 @@ def submit(s: Store, project_id: str, spec: plans.BatchSpec, *, base: str | None
         # origin/main was July's, and a worker's own fetch cannot write the shared .git from its
         # sandbox (kira-cloudflare-a2, Oct 14: wrong "on main?" verdicts). Refresh all of them.
         gitops.git(repo, "fetch", "-q", "--prune", "origin", check=False)
-    base_sha = gitops.rev(repo, base or proj["default_branch"])
+    base_sha = resolve_project_base(repo, proj["default_branch"], base)
     if base_sha is None and cfg.shadow_of:
         # B6: a shadow clone may not have the base yet; fetch only (its push URL is disabled)
         gitops.git(repo, "fetch", "-q", "origin", check=False)
         if base:
             gitops.git(repo, "fetch", "-q", "origin", base, check=False)
-        base_sha = gitops.rev(repo, base or proj["default_branch"])
+        base_sha = resolve_project_base(repo, proj["default_branch"], base)
     if base_sha is None:
         problems.append(f"base {base or proj['default_branch']!r} is not a commit")
     if base_sha:
