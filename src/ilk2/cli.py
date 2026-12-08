@@ -451,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if a.pcmd == "set":
                 cfg = batches.project_config(s, a.project_id)
-                known = set(batches.ProjectConfig.__dataclass_fields__)
+                known = set(batches.ProjectConfig.__dataclass_fields__) | {"default_branch"}
                 changes = {}
                 for kv in a.assignments:
                     k, sep, v = kv.partition("=")
@@ -471,11 +471,30 @@ def main(argv: list[str] | None = None) -> int:
                     if problem:
                         _out({"error": "rejected", "problems": [problem]}, True)
                         return 2
+                metadata = {}
+                if "default_branch" in changes:
+                    branch = changes["default_branch"]
+                    repo = Path(s.get("projects", a.project_id)["repo_root"])
+                    try:
+                        if not isinstance(branch, str) or not branch:
+                            raise ValueError("not a branch name")
+                        # --branch rejects option-like names/HEAD; the full ref check
+                        # also rejects checkout shorthand such as @{-1} literally.
+                        gitops.git(repo, "check-ref-format", "--branch", branch)
+                        gitops.git(repo, "check-ref-format", f"refs/heads/{branch}")
+                        if batches.resolve_project_base(repo, branch) is None:
+                            raise ValueError("branch is not present locally")
+                    except (ValueError, OSError, gitops.GitError):
+                        _out({"error": "rejected", "problems": [
+                            "default_branch must name a valid local branch or origin tracking branch"]}, True)
+                        return 2
+                    metadata["default_branch"] = changes.pop("default_branch")
                 for k, v in changes.items():
                     setattr(cfg, k, v)
-                s.update("projects", a.project_id, {"config": json.dumps(asdict(cfg))},
+                fields = {"config": json.dumps(asdict(cfg))} if changes else {}
+                s.update("projects", a.project_id, {**fields, **metadata},
                          actor="human", reason="project set " + " ".join(a.assignments))
-                _out({"project": a.project_id, "set": changes}, True)
+                _out({"project": a.project_id, "set": {**changes, **metadata}}, True)
                 return 0
             if a.pcmd == "take-over":
                 proj = s.get("projects", a.project_id)
@@ -534,14 +553,14 @@ def main(argv: list[str] | None = None) -> int:
                 if a.check:
                     proj = s.get("projects", a.project)
                     repo = Path(proj["repo_root"])
-                    base_sha = gitops.rev(repo, a.branch or a.base or proj["default_branch"])
+                    base_sha = batches.resolve_project_base(repo, proj["default_branch"], a.branch or a.base)
                     detail["gates"] = batches.gate_resolutions(spec, repo, base_sha)[0]
                 _out({"error": "rejected", "problems": e.problems, **detail}, True)  # B3: one shape
                 return 2
             if a.check:
                 proj = s.get("projects", a.project)
                 repo = Path(proj["repo_root"])
-                base_sha = gitops.rev(repo, a.branch or a.base or proj["default_branch"])
+                base_sha = batches.resolve_project_base(repo, proj["default_branch"], a.branch or a.base)
                 bb = batches.base_behind(repo, base_sha, proj["default_branch"]) if base_sha else None
                 warn = batches.base_warning(bb)
                 warns = ([warn] if warn else []) + batches.plan_warnings(spec) + \
