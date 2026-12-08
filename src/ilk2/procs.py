@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -91,6 +92,8 @@ def processes_in(root: Path) -> list[tuple[int, str]]:
     so macOS asked for OneDrive and other apps' data on ilk2's behalf (Oct 13)."""
     import ctypes
     real = os.path.realpath(root)
+    if sys.platform.startswith("linux"):
+        return _linux_processes_in(real)
     lib = _libproc()
     n = lib.proc_listpids(PROC_ALL_PIDS, 0, None, 0)
     pids = (ctypes.c_int * (n // ctypes.sizeof(ctypes.c_int) + 64))()
@@ -102,6 +105,27 @@ def processes_in(root: Path) -> list[tuple[int, str]]:
         info = _cwd_and_name(lib, pid)
         if info and (info[0] == real or info[0].startswith(real + os.sep)):
             rows.append((pid, info[1]))
+    return rows
+
+
+PROC = Path("/proc")
+
+
+def _linux_processes_in(real: str) -> list[tuple[int, str]]:
+    """Linux twin of the libproc scan (fleet c, Dec 8): the kernel reports each cwd through the
+    /proc/<pid>/cwd link, and readlink neither opens nor stats the target. Like proc_pidinfo, it
+    is refused (EACCES) for another user's process, so the scan stays "of this user"."""
+    rows = []
+    for entry in PROC.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cwd = os.readlink(entry / "cwd")
+            name = (entry / "comm").read_text().strip()
+        except OSError:
+            continue  # gone, or not ours
+        if cwd == real or cwd.startswith(real + os.sep):
+            rows.append((int(entry.name), name))
     return rows
 
 

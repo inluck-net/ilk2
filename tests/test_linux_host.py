@@ -169,6 +169,109 @@ def test_a_desktop_notice_is_logged_not_osascripted_off_macos(ilk, linux, monkey
     assert "batch b-1 is blocked" in (paths.logs() / "notify.log").read_text()
 
 
+# -- worker sandbox: sandbox-exec (Seatbelt) -> bubblewrap -----------------------------------
+
+def _attempt(tmp_path):
+    from ilk2 import worker
+    files = worker.AttemptFiles(tmp_path / "store" / "attempt")
+    for d in (files.tmp, files.config, files.logs):
+        d.mkdir(parents=True)
+    wt = tmp_path / "store" / "worktrees" / "b-1"
+    wt.mkdir(parents=True)
+    return worker, files, wt
+
+
+def test_bwrap_masks_private_dirs_then_binds_the_allowed_ones(tmp_path):
+    worker, files, wt = _attempt(tmp_path)
+    secret = tmp_path / "manager-home"
+    secret.mkdir()
+    args = worker.bwrap_args(wt, files, [str(tmp_path / "gone")],
+                             private=[str(tmp_path / "store"), str(secret), str(tmp_path / "nope")])
+    assert args[:9] == ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs",
+                        "/tmp"] and args[-1] == "--"
+    assert "--die-with-parent" not in args  # the worker gets its TERM grace, as under sandbox-exec
+    masks = [args[i + 1] for i, a in enumerate(args) if a == "--tmpfs"]
+    binds = [args[i + 1] for i, a in enumerate(args) if a == "--bind"]
+    assert masks == ["/tmp", str(tmp_path / "store"), str(secret)]  # a missing private dir: skipped
+    assert binds == [os.path.realpath(p) for p in (wt, files.tmp, files.config, files.logs)]
+    # allowed binds come after every mask, so the worktree inside the masked store stays writable
+    assert max(i for i, a in enumerate(args) if a == "--tmpfs") < min(
+        i for i, a in enumerate(args) if a == "--bind")
+
+
+def test_dispatch_runs_the_worker_inside_bwrap_on_linux(linux, monkeypatch, tmp_path):
+    worker, files, wt = _attempt(tmp_path)
+    cfg = worker.WorkerConfig(template=tmp_path / "no-template", hook=False)
+    worker.prepare(cfg, files, wt, [])
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_popen(argv, **k):
+        seen["argv"] = argv
+        raise Stop
+    monkeypatch.setattr(worker.subprocess, "Popen", fake_popen)
+    with pytest.raises(Stop):
+        worker.dispatch(cfg, files, wt, "do the step")
+    assert seen["argv"][0] == "bwrap" and "/usr/bin/sandbox-exec" not in seen["argv"]
+    cut = seen["argv"].index("--")
+    assert seen["argv"][cut + 1] == cfg.claude_bin
+    assert ["--bind", os.path.realpath(wt), os.path.realpath(wt)] == seen["argv"][
+        seen["argv"].index(os.path.realpath(wt)) - 1:seen["argv"].index(os.path.realpath(wt)) + 2]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not __import__("shutil").which("bwrap"),
+                    reason="live bubblewrap check")
+def test_live_the_sandbox_confines_writes_and_hides_private_dirs(tmp_path):
+    worker, files, wt = _attempt(tmp_path)
+    secret = tmp_path / "manager-home"
+    secret.mkdir()
+    (secret / "settings.json").write_text("token")
+    (tmp_path / "store" / "state.db").write_text("store")
+    outside = tmp_path / "outside.txt"
+    script = (f"echo ok > {wt}/edit.py; echo x > {outside}; echo t > /tmp/scratch;"
+              f" cat {secret}/settings.json; cat {tmp_path}/store/state.db; exit 0")
+    args = worker.bwrap_args(wt, files, private=[str(tmp_path / "store"), str(secret)])
+    p = subprocess.run([*args, "/bin/sh", "-c", script], capture_output=True, text=True)
+    assert (wt / "edit.py").read_text() == "ok\n"            # the worktree is writable
+    assert not outside.exists()                              # nothing outside the allow-list
+    assert "token" not in p.stdout and "store" not in p.stdout  # private dirs read as empty
+    assert not os.path.exists("/tmp/scratch") or open("/tmp/scratch").read() != "t\n"
+
+
+# -- procs.processes_in: libproc.dylib -> /proc/<pid>/cwd ------------------------------------
+
+def test_processes_in_reads_cwd_links_from_proc_on_linux(linux, monkeypatch, tmp_path):
+    from ilk2 import procs
+    root = tmp_path / "wt"
+    (root / "sub").mkdir(parents=True)
+    fake = tmp_path / "proc"
+    for pid, cwd, comm in ((11, root, "bun"), (12, root / "sub", "node"),
+                           (13, tmp_path / "wt-other", "zsh"), (14, None, "gone")):
+        d = fake / str(pid)
+        d.mkdir(parents=True)
+        (d / "comm").write_text(comm + "\n")
+        if cwd is not None:
+            os.symlink(cwd, d / "cwd")  # a dangling link is fine: readlink never follows it
+    (fake / "self").mkdir()
+    monkeypatch.setattr(procs, "PROC", fake)
+    monkeypatch.setattr(procs, "_libproc", lambda: pytest.fail("libproc on Linux"))
+    assert sorted(procs.processes_in(root)) == [(11, "bun"), (12, "node")]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="live Linux check")
+def test_live_processes_in_finds_a_child_in_the_root(tmp_path):
+    from ilk2 import procs
+    p = subprocess.Popen(["sleep", "30"], cwd=tmp_path)
+    try:
+        assert (p.pid, "sleep") in procs.processes_in(tmp_path)
+        assert [r for r in procs.sweep(tmp_path) if r[0] == p.pid]
+        assert p.wait(timeout=5) == -9
+    finally:
+        p.kill()
+
+
 # -- live, on a real Linux host only ---------------------------------------------------------
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="live Linux check")

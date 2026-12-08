@@ -124,6 +124,34 @@ def sandbox_profile(worktree: Path, files: AttemptFiles, extra: list[str] = (),
             '  (regex #"^/private/tmp/claude-[0-9a-f]+-cwd$"))\n' + reads)
 
 
+def bwrap_args(worktree: Path, files: AttemptFiles, extra: list[str] = (),
+               private: list[str] | None = None) -> list[str]:
+    """The Linux twin of sandbox_profile (bubblewrap; fleet c, Dec 8): the same write allow-list
+    and the same hidden dirs, as a mount layout instead of a Seatbelt profile.
+    - The root is read-only; /dev stays writable, as the profile allows /dev.
+    - /tmp is a private tmpfs. On macOS the profile allows Claude Code's scratch under
+      /private/tmp and the per-user temp dir; a private /tmp gives the worker the same writes
+      without letting it touch the host's /tmp.
+    - Each private dir is masked by an empty tmpfs; then every allowed dir is bound writable on
+      top, so a worktree inside the store stays reachable (the profile's "later rules win").
+      Bind sources are host paths, so an allowed dir under /tmp is reachable too.
+    Network is not restricted, as `(allow default)` leaves it on macOS.
+    No --die-with-parent: sandbox-exec execs the worker, so on macOS a group TERM reaches the
+    worker alone and it gets the TERM grace. With --die-with-parent, bwrap's own death on that
+    TERM would SIGKILL the worker at once (test_s17). Without it, the group TERM, KILL and the
+    cwd sweep treat the worker exactly as on macOS."""
+    allowed = [os.path.realpath(p) for p in (worktree, files.tmp, files.config, files.logs, *extra)]
+    private = private_dirs() if private is None else private
+    args = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp"]
+    for p in private:
+        if os.path.isdir(p):
+            args += ["--tmpfs", p]
+    for p in dict.fromkeys(allowed):
+        if os.path.exists(p):
+            args += ["--bind", p, p]
+    return args + ["--"]
+
+
 def prepare(cfg: WorkerConfig, files: AttemptFiles, worktree: Path, gate_commands: list[list[str]],
             fresh_config: bool = True) -> None:
     """Create the attempt's config dir, temp dir and logs. Values are never printed."""
@@ -155,6 +183,9 @@ def prepare(cfg: WorkerConfig, files: AttemptFiles, worktree: Path, gate_command
     (files.logs / "deny_commands.json").write_text(json.dumps(cfg.deny_commands))
     (files.logs / "sandbox.sb").write_text(sandbox_profile(worktree, files,
                                                            [*cfg.sandbox_allow, *cfg.write_dirs]))
+    if sys.platform.startswith("linux"):
+        (files.logs / "sandbox.bwrap.json").write_text(json.dumps(
+            bwrap_args(worktree, files, [*cfg.sandbox_allow, *cfg.write_dirs])))
 
 
 def worker_env(files: AttemptFiles, worktree: Path) -> dict[str, str]:
@@ -365,7 +396,9 @@ def dispatch(cfg: WorkerConfig, files: AttemptFiles, worktree: Path, prompt: str
         argv += ["--model", cfg.model]
     if cfg.effort:
         argv += ["--effort", cfg.effort]
-    if cfg.sandbox:
+    if cfg.sandbox and sys.platform.startswith("linux"):
+        argv = [*json.loads((files.logs / "sandbox.bwrap.json").read_text()), *argv]
+    elif cfg.sandbox:
         argv = ["/usr/bin/sandbox-exec", "-f", str(files.logs / "sandbox.sb"), *argv]
     log = files.logs / ("resume.jsonl" if resume else "start.jsonl")
     t0 = time.monotonic()
