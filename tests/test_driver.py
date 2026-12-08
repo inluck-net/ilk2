@@ -900,7 +900,7 @@ def test_three_batches_of_one_project_run_at_once(ilk):
 
 
 def test_a_finished_batchs_worktree_goes_after_the_keep_window_its_branch_stays(ilk):
-    from ilk2 import supervisor
+    from ilk2 import paths, supervisor
     ilk.make_repo()
     ilk.project()
     ilk.script([GOOD])
@@ -909,13 +909,16 @@ def test_a_finished_batchs_worktree_goes_after_the_keep_window_its_branch_stays(
     b = ilk.s.get("batches", bid)
     root = Path(b["execution_root"])
     sp = supervisor.Supervisor(ilk.s, load_check=False)
-    assert sp.gc_worktrees() == [] and root.exists()            # inside the keep window
+    sp.gc_worktrees()
+    assert root.exists()                                         # inside the keep window
+    assert not paths.diag(bid).exists()                          # diag goes at once (Oct 25)
     with ilk.s.tx() as c:
         c.execute("UPDATE transitions SET at = at - ? WHERE entity = 'batches' AND entity_id = ?",
                   (sp.b.worktrees_keep + 60, bid))
     assert sp.gc_worktrees() == [bid]
     assert not root.exists()
     assert ilk.git(ilk.repo, "rev-parse", "--verify", b["branch"])  # the branch stays
+
 
 
 def test_a_repair_step_is_not_red_first_checked(ilk):

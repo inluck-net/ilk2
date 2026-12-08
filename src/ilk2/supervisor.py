@@ -58,6 +58,27 @@ def linux_mem_available(meminfo: str) -> int:
     raise RuntimeError("/proc/meminfo has no MemAvailable line")
 
 
+GC_PASS_BUDGET = 60.0
+
+
+GC_REMOVE_CAP = 15 * 60
+
+
+GC_HEARTBEAT_S = 1.0
+
+
+def start_remove_dir(path: Path) -> subprocess.Popen:
+    """`rm -rf` on a directory of the hourly pass (a run's tmp dir, a batch's diag dir), as a
+    child the supervisor waits for (Supervisor.remove). A tmp dir's path comes from a glob
+    over run dirs, and the command is rm -rf, so anything that is not strictly inside ILK2's
+    data directory is refused."""
+    path, data = Path(os.path.normpath(path)), Path(os.path.normpath(paths.data()))
+    if path == data or not path.is_relative_to(data):
+        raise ValueError(f"refusing to remove {path}: not inside {data}")
+    return subprocess.Popen(["/bin/rm", "-rf", "--", str(path)], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 class Supervisor:
     def __init__(self, s: Store, b: bounds.Bounds | None = None, drive_cmd: list[str] | None = None,
                  host_budget: int = HOST_BUDGET, load_check: bool = True):
@@ -134,6 +155,38 @@ class Supervisor:
             return
         self.admit()
         self.rsi_tick(now_w)
+
+    def heartbeat(self) -> None:
+        """Re-stamp the tick from inside a tick. To the health job a working supervisor and a
+        hung one differ only by this stamp (health.py:44-51): a tick that is waiting on a
+        removal is alive, and must not be read as stale and kickstarted (rezmac, Dec 8: the
+        kickstart ended three live runs `lost`)."""
+        with self.s.tx() as c:
+            c.execute("UPDATE supervisor SET tick_wall = ?, tick_mono = ? WHERE id = 1",
+                      (clock.wall(), clock.mono()))
+
+
+    def remove(self, start) -> None:
+        """Run one removal of the hourly pass as a child and wait for it, re-stamping the tick
+        while it runs, and stop it once it has run for GC_REMOVE_CAP. What it deleted stays
+        deleted, and the next pass finds what is left: a `git worktree remove` that is killed
+        leaves the tree registered, and a tmp dir `rm` did not finish is globbed again. I4
+        holds as for any other child: this supervisor started it and is the one that ends it,
+        by its own process group, sweeping nothing."""
+        child = start()
+        begun = clock.mono()
+        while child.poll() is None:
+            self.heartbeat()
+            if clock.mono() - begun >= GC_REMOVE_CAP:
+                procs.terminate_group(child.pid, reap=self.heartbeat,
+                                      term_grace_s=self.b.term_grace, kill_grace_s=self.b.kill_grace)
+                child.poll()  # reaped now that it is dead; a survivor of SIGKILL is not waited on
+                break
+            try:
+                child.wait(timeout=GC_HEARTBEAT_S)  # over as soon as a quick removal is
+            except subprocess.TimeoutExpired:
+                pass
+
 
     RSI_EVERY_S = 30 * 60  # judgment call: candidates change slowly; wrong if reviews idle on it
 
@@ -535,39 +588,64 @@ class Supervisor:
             n_live += 1
 
     def gc_worktrees(self) -> list[str]:
-        """Remove what a finished batch left on disk once it has been finished for
-        worktrees_keep: its ilk2-made worktree (the branch stays), its diag worktrees, and its
-        runs' temp dirs (logs stay). A root another unfinished batch uses is left alone."""
-        import shutil
-        now, out = clock.wall(), []
+        """Remove what a finished (shipped or cancelled) batch left on disk.
+        - Its diag worktrees at the first pass after it ends with no live run: they are probe
+          caches, and only ship removed them, so a cancelled batch kept them for the whole
+          window (the diagnostic-cache incident, Oct 25: "Detached HEAD" entries piling up in Orca).
+        - Its ilk2-made worktree (the branch stays) and its runs' temp dirs (logs stay) after
+          worktrees_keep, never while its delivery is open (docs/10: the deliverer is handed
+          the execution root), while a consumer holds or is fenced on its root lease (Codex
+          review, Oct 25), or while another unfinished batch uses the root."""
+        now, out, start = clock.wall(), [], clock.mono()
         for b in self.s.all(
                 "SELECT b.*, p.repo_root, (SELECT MAX(t.at) FROM transitions t WHERE t.entity = "
                 "'batches' AND t.entity_id = b.id AND t.to_state IN ('shipped', 'cancelled')) AS "
                 "ended FROM batches b JOIN projects p ON p.id = b.project_id WHERE b.status IN "
                 "('shipped', 'cancelled')"):
-            if not b["ended"] or now - b["ended"] < self.b.worktrees_keep:
+            if not b["ended"]:
                 continue
-            root = Path(b["execution_root"])
-            if self.s.one("SELECT 1 FROM batches WHERE execution_root = ? AND status NOT IN "
-                          "('shipped', 'cancelled')", b["execution_root"]):
-                continue
+            if clock.mono() - start >= GC_PASS_BUDGET:
+                break  # the rest next pass: a tick must not stall on large removals (Oct 25)
             did = False
-            if root.parent == paths.worktrees() and root.exists():
-                gitops.remove_worktree(Path(b["repo_root"]), root)
-                did = True
             diag = paths.diag(b["id"])
-            if diag.exists():
+            if diag.exists() and not self.s.one(
+                    "SELECT 1 FROM runs WHERE batch_id = ? AND status != 'ended'", b["id"]):
                 for w in diag.iterdir():
-                    gitops.remove_worktree(Path(b["repo_root"]), w)
-                shutil.rmtree(diag, ignore_errors=True)
+                    self.remove(lambda: gitops.start_remove_worktree(Path(b["repo_root"]), w))
+                # the dir itself the same way: a worktree removal stopped at the cap leaves
+                # its remains here, and an in-process rmtree would finish them uncapped
+                self.remove(lambda: start_remove_dir(diag))
                 did = True
-            for r in self.s.all("SELECT id FROM runs WHERE batch_id = ?", b["id"]):
-                for tmp in paths.run_dir(r["id"]).glob("a-*/tmp"):
-                    shutil.rmtree(tmp, ignore_errors=True)
-                    did = True
+            if now - b["ended"] >= self.b.worktrees_keep and not self.s.one(
+                    "SELECT 1 FROM deliveries WHERE id = ? AND status IN ('owed', 'claimed', "
+                    "'failed')", b["id"]) and not self.s.one(
+                    "SELECT 1 FROM batches WHERE execution_root = ? AND status NOT IN "
+                    "('shipped', 'cancelled')", b["execution_root"]) and not self.s.one(
+                    # a consumer (or a fenced, expired one) may still recover from the root
+                    "SELECT 1 FROM root_leases WHERE root = ? AND holder NOT IN ('released', "
+                    "'reclaimed')",
+                    b["execution_root"]):
+                root = Path(b["execution_root"])
+                if root.parent == paths.worktrees() and root.exists():
+                    # Claimed first, so a consumer cannot acquire it mid-removal; a root with
+                    # no lease row was never leasable.
+                    claim = lease.gc_claim(self.s, str(root)) if lease.get(self.s, str(root)) else 0
+                    if claim is not None:
+                        try:
+                            self.remove(lambda: gitops.start_remove_worktree(
+                                Path(b["repo_root"]), root))
+                        finally:  # still there, by failure or exception: give it back
+                            if root.exists() and claim:
+                                lease.gc_unclaim(self.s, str(root), claim)
+                        did = not root.exists()
+                for r in self.s.all("SELECT id FROM runs WHERE batch_id = ?", b["id"]):
+                    for tmp in paths.run_dir(r["id"]).glob("a-*/tmp"):
+                        self.remove(lambda: start_remove_dir(tmp))  # looked up at call time
+                        did = True
             if did:
                 out.append(b["id"])
         return out
+
 
     def reload_host_config(self) -> None:
         """host.json is re-read every tick: a budget change needs no supervisor restart, which

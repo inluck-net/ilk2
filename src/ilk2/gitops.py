@@ -223,3 +223,14 @@ def is_ancestor(root: Path, a: str, b: str) -> bool:
     """True if commit a is an ancestor of (or equal to) commit b."""
     return subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", a, b],
                           capture_output=True).returncode == 0
+
+
+def start_remove_worktree(repo: Path, path: Path) -> subprocess.Popen:
+    """`remove_worktree` as a child the caller waits for itself (Supervisor.remove), in its own
+    session so it can be stopped as a group. A killed `git worktree remove` is safe to run
+    again: what it deleted stays deleted, the tree stays registered and not prunable, and the
+    next run exits 0."""
+    e = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
+    return subprocess.Popen(["git", *NO_HOOKS, "-C", str(repo), "worktree", "remove", "--force",
+                             str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=e, start_new_session=True)
