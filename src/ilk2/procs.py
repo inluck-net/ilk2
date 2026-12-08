@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -30,10 +31,30 @@ def process_table() -> list[tuple[int, int, int, str]]:
 
 
 def start_time(pid: int) -> str | None:
-    """The process's start time as ps reports it; None if it is gone."""
+    """The process's start time, as an opaque identity token; None if it is gone.
+
+    macOS: ps lstart. Linux: the starttime field of /proc/<pid>/stat (clock ticks since boot).
+    procps derives lstart from the wall clock, and WSL steps the wall clock, so one live
+    process read 20:44:49 and then 20:44:51 (fleet c, Dec 8): health called it gone and
+    restarted a healthy supervisor every minute."""
+    if sys.platform.startswith("linux"):
+        return _linux_start_ticks(pid)
     out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
     s = out.stdout.strip()
     return s or None
+
+
+def _linux_start_ticks(pid: int) -> str | None:
+    try:
+        stat = (PROC / str(pid) / "stat").read_text()
+    except OSError:
+        return None  # gone
+    fields = stat.rsplit(")", 1)[-1].split()  # comm may hold ')' or spaces
+    if not fields or fields[0] == "Z":
+        # An unreaped zombie stays in /proc until its new parent (a subreaper) reaps it,
+        # which is asynchronous; process_table already leaves zombies out (test_s11).
+        return None
+    return f"ticks:{fields[19]}"  # field 22 of stat; fields[0] is field 3 (state)
 
 
 def is_same_process(pid: int | None, recorded_start: str | None) -> bool:
@@ -91,6 +112,8 @@ def processes_in(root: Path) -> list[tuple[int, str]]:
     so macOS asked for OneDrive and other apps' data on ilk2's behalf (Oct 13)."""
     import ctypes
     real = os.path.realpath(root)
+    if sys.platform.startswith("linux"):
+        return _linux_processes_in(real)
     lib = _libproc()
     n = lib.proc_listpids(PROC_ALL_PIDS, 0, None, 0)
     pids = (ctypes.c_int * (n // ctypes.sizeof(ctypes.c_int) + 64))()
@@ -102,6 +125,27 @@ def processes_in(root: Path) -> list[tuple[int, str]]:
         info = _cwd_and_name(lib, pid)
         if info and (info[0] == real or info[0].startswith(real + os.sep)):
             rows.append((pid, info[1]))
+    return rows
+
+
+PROC = Path("/proc")
+
+
+def _linux_processes_in(real: str) -> list[tuple[int, str]]:
+    """Linux twin of the libproc scan (fleet c, Dec 8): the kernel reports each cwd through the
+    /proc/<pid>/cwd link, and readlink neither opens nor stats the target. Like proc_pidinfo, it
+    is refused (EACCES) for another user's process, so the scan stays "of this user"."""
+    rows = []
+    for entry in PROC.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cwd = os.readlink(entry / "cwd")
+            name = (entry / "comm").read_text().strip()
+        except OSError:
+            continue  # gone, or not ours
+        if cwd == real or cwd.startswith(real + os.sep):
+            rows.append((int(entry.name), name))
     return rows
 
 

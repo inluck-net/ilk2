@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 
 from . import bounds, clock, notify, paths, procs
 from .store import Store
@@ -21,6 +22,8 @@ LABEL = "net.inluck.ilk2.supervisor"
 def kickstart_cmd() -> list[str]:
     if os.environ.get("ILK2_KICKSTART_CMD"):
         return json.loads(os.environ["ILK2_KICKSTART_CMD"])
+    if sys.platform.startswith("linux"):  # the systemd user unit release.install writes
+        return ["systemctl", "--user", "restart", "ilk2-supervisor.service"]
     return ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LABEL}"]
 
 

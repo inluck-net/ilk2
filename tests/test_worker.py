@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -98,7 +99,9 @@ def test_sandbox_denies_write_outside(env, tmp_path):
     import shutil
     import tempfile
     cfg, files, wt = env
-    out_dir = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ilk2-test-outside-"))
+    # Linux: not /tmp, which is private inside bwrap (a write there succeeds and never leaves)
+    out_dir = Path(tempfile.mkdtemp(dir="/private/tmp" if sys.platform == "darwin" else Path.home(),
+                                    prefix="ilk2-test-outside-"))
     try:
         script(files, actions=[{"write": str(out_dir / "outside.txt"), "text": "x"}])
         out = worker.dispatch(cfg, files, wt, "x").wait(30)
@@ -309,6 +312,8 @@ def test_processes_in_reads_cwds_from_the_kernel_not_lsof(tmp_path, monkeypatch)
         p.wait()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="runs the Seatbelt profile directly; "
+                    "Linux: test_linux_host::test_live_the_sandbox_confines_writes_and_hides_private_dirs")
 def test_sandbox_hides_engine_data_but_not_the_worktree(env, tmp_path):
     # gh-resolve P5 batch, Oct 13: a worker read state.db and ilk2's run dirs for 21 minutes.
     cfg, files, wt = env
@@ -396,6 +401,8 @@ def test_private_dirs_hide_data_not_v1_code(monkeypatch, tmp_path):
     assert os.path.realpath(tmp_path / ".ilk") not in hidden
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS mktemp ignores TMPDIR; Linux's bare "
+                    "mktemp writes to the sandbox's private /tmp")
 def test_sandboxed_bare_mktemp_works(env, tmp_path):
     # macOS mktemp ignores TMPDIR; kira's consistency script's bare mktemp failed in V1's sandbox.
     cfg, files, wt = env
