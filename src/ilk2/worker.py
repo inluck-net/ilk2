@@ -39,6 +39,27 @@ QUOTA = re.compile(r"quota|insufficient.?balance|usage limit|credit balance", re
 LONG_REQUEST_S = 60.0  # a "long request" (evidence E5): thinking plus one large write
 
 
+def _retryable_provider_result(result: dict) -> bool:
+    """Trusted terminal fields, never model/tool text, select the existing API budget.
+
+    Issue #14: the CLI can emit subtype=success while is_error=true and the
+    provider status or transport failure is only present in structured fields.
+    Keep unknown/malformed fields on the legacy classification path.
+    """
+    if result.get("is_error") is not True:
+        return False
+    status = result.get("api_error_status")
+    if status is not None:
+        if type(status) is not int:
+            return False
+        if status == 429 or 500 <= status <= 599:
+            return True
+        if 400 <= status <= 499:
+            return False
+    return (result.get("api_error_type") in ("rate_limit_error", "overloaded_error")
+            or result.get("api_error") == "connection_failed")
+
+
 @dataclass
 class WorkerConfig:
     claude_bin: str = "claude"
@@ -355,7 +376,7 @@ class Dispatch:
             text = str(r.get("result", ""))
             if QUOTA.search(text):
                 return "quota"
-            if API_ERROR.search(text):
+            if _retryable_provider_result(r) or API_ERROR.search(text):
                 return "api"
             return "error"
         return "done"
