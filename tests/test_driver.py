@@ -909,7 +909,7 @@ def test_a_finished_batchs_worktree_goes_after_the_keep_window_its_branch_stays(
     b = ilk.s.get("batches", bid)
     root = Path(b["execution_root"])
     sp = supervisor.Supervisor(ilk.s, load_check=False)
-    sp.gc_worktrees()
+    assert sp.gc_worktrees() == [bid]
     assert root.exists()                                         # inside the keep window
     assert not paths.diag(bid).exists()                          # diag goes at once (Oct 25)
     with ilk.s.tx() as c:
@@ -918,7 +918,6 @@ def test_a_finished_batchs_worktree_goes_after_the_keep_window_its_branch_stays(
     assert sp.gc_worktrees() == [bid]
     assert not root.exists()
     assert ilk.git(ilk.repo, "rev-parse", "--verify", b["branch"])  # the branch stays
-
 
 
 def test_a_repair_step_is_not_red_first_checked(ilk):
