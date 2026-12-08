@@ -103,9 +103,12 @@ def runner_alive(key: str) -> int | None:
 
 
 def _started_epoch(pid: int) -> float | None:
+    # A wall-clock start, compared with a file's mtime: ps lstart on both OSes. Not
+    # procs.start_time, which on Linux is an identity token (boot ticks), not a date.
+    import subprocess
     from datetime import datetime
-    from .procs import start_time
-    s = start_time(pid)
+    s = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                       text=True).stdout.strip()
     try:
         return datetime.strptime(" ".join(s.split()), "%a %b %d %H:%M:%S %Y").timestamp() if s else None
     except ValueError:
