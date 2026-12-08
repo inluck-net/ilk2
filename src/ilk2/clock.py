@@ -5,8 +5,9 @@ so a value written by one process can be compared with another's on the same boo
 time is stored next to it; values from a different boot are not comparable.
 
 On Linux (fleet c, WSL2; Chad, Dec 8) time.monotonic() is CLOCK_MONOTONIC: also one clock per
-boot, shared by every process, and also stopped during suspend. The boot time comes from the
-`btime` line of /proc/stat instead of sysctl.
+boot, shared by every process, and also stopped during suspend. The boot identity there is the
+kernel's boot_id, not /proc/stat `btime`: btime is derived from the wall clock, and WSL steps
+the wall clock (it moved 4 s within 30 min on fleet c), so a btime compare reads as a reboot.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
-PROC_STAT = Path("/proc/stat")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 
 def wall() -> float:
@@ -30,18 +31,20 @@ def mono() -> float:
 
 @lru_cache(maxsize=1)
 def boot_time() -> int:
-    """Boot time in epoch seconds; changes only on reboot. macOS: kern.boottime. Linux: btime."""
+    """A per-boot value that changes only on reboot; only ever compared for equality.
+    macOS: kern.boottime in epoch seconds. Linux: the boot_id, as an integer."""
     if sys.platform.startswith("linux"):
-        return linux_btime(PROC_STAT.read_text())
+        return linux_boot_id(BOOT_ID.read_text())
     out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
                          check=True).stdout
     # "{ sec = 1760000000, usec = 123 } Mon Oct 13 ..."
     return int(out.split("sec =")[1].split(",")[0])
 
 
-def linux_btime(proc_stat: str) -> int:
-    """The `btime <seconds>` line of /proc/stat. A missing line raises: no guessed boot time."""
-    for line in proc_stat.splitlines():
-        if line.startswith("btime "):
-            return int(line.split()[1])
-    raise RuntimeError("/proc/stat has no btime line")
+def linux_boot_id(text: str) -> int:
+    """The kernel's random boot_id (a UUID, new on every boot) as a 63-bit integer, so it fits
+    the INTEGER boot_time columns. A malformed id raises: no guessed boot."""
+    hexid = text.strip().replace("-", "")
+    if len(hexid) != 32:
+        raise RuntimeError(f"malformed boot_id {text.strip()!r}")
+    return int(hexid, 16) >> 65

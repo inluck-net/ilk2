@@ -174,7 +174,11 @@ def units(py: str) -> dict[str, str]:
 
     return {
         SUPERVISOR_UNIT: service("ilk2 supervisor (launchd twin: KeepAlive)", "supervise",
-                                 "supervisor", ["Restart=always", "RestartSec=10"])
+                                 "supervisor", ["Restart=always", "RestartSec=10",
+                                                # drivers run in their own sessions and outlive
+                                                # a supervisor restart, as under launchd; the
+                                                # default (control-group) kills every run
+                                                "KillMode=process"])
         + "\n[Install]\nWantedBy=default.target\n",
         HEALTH_UNIT: service("ilk2 health job", "health", "health", ["Type=oneshot"]),
         HEALTH_TIMER: "\n".join(["[Unit]", "Description=ilk2 health job every 60 s (launchd twin: "

@@ -31,22 +31,30 @@ def process_table() -> list[tuple[int, int, int, str]]:
 
 
 def start_time(pid: int) -> str | None:
-    """The process's start time as ps reports it; None if it is gone."""
-    if sys.platform.startswith("linux") and _linux_zombie(pid):
-        # Linux keeps an unreaped zombie in ps until its new parent (a subreaper) reaps it,
-        # which is asynchronous; process_table already leaves zombies out (test_s11).
-        return None
+    """The process's start time, as an opaque identity token; None if it is gone.
+
+    macOS: ps lstart. Linux: the starttime field of /proc/<pid>/stat (clock ticks since boot).
+    procps derives lstart from the wall clock, and WSL steps the wall clock, so one live
+    process read 20:44:49 and then 20:44:51 (fleet c, Dec 8): health called it gone and
+    restarted a healthy supervisor every minute."""
+    if sys.platform.startswith("linux"):
+        return _linux_start_ticks(pid)
     out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
     s = out.stdout.strip()
     return s or None
 
 
-def _linux_zombie(pid: int) -> bool:
+def _linux_start_ticks(pid: int) -> str | None:
     try:
         stat = (PROC / str(pid) / "stat").read_text()
     except OSError:
-        return False  # gone (ps then says so too) or unreadable: ps decides
-    return stat.rsplit(")", 1)[-1].split()[:1] == ["Z"]
+        return None  # gone
+    fields = stat.rsplit(")", 1)[-1].split()  # comm may hold ')' or spaces
+    if not fields or fields[0] == "Z":
+        # An unreaped zombie stays in /proc until its new parent (a subreaper) reaps it,
+        # which is asynchronous; process_table already leaves zombies out (test_s11).
+        return None
+    return f"ticks:{fields[19]}"  # field 22 of stat; fields[0] is field 3 (state)
 
 
 def is_same_process(pid: int | None, recorded_start: str | None) -> bool:

@@ -29,22 +29,58 @@ def _no_subprocess(module, monkeypatch):
     monkeypatch.setattr(module.subprocess, "run", refuse)
 
 
-# -- clock.boot_time: sysctl kern.boottime -> /proc/stat btime ---------------------------------
+# -- clock.boot_time: sysctl kern.boottime -> the kernel boot_id ------------------------------
+# Not /proc/stat btime: it follows wall-clock steps (WSL moved it 4 s in 30 min on fleet c),
+# and a changed boot_time reads as a reboot, which writes off every live run.
 
-def test_boot_time_reads_btime_from_proc_stat_on_linux(linux, monkeypatch, tmp_path):
-    stat = tmp_path / "stat"
-    stat.write_text("cpu  1 2 3\nintr 5\nctxt 9\nbtime 1765150000\nprocesses 7\n")
-    monkeypatch.setattr(clock, "PROC_STAT", stat)
+def test_boot_time_is_the_boot_id_on_linux(linux, monkeypatch, tmp_path):
+    bid = tmp_path / "boot_id"
+    bid.write_text("3f1c2a9e-7b44-4d0e-9a51-0c6b2e8d7f10\n")
+    monkeypatch.setattr(clock, "BOOT_ID", bid)
     _no_subprocess(clock, monkeypatch)
-    assert clock.boot_time() == 1765150000
+    v = clock.boot_time()
+    assert v == int("3f1c2a9e7b444d0e9a510c6b2e8d7f10", 16) >> 65
+    assert 0 < v < 2**63  # fits the INTEGER boot_time columns
 
 
-def test_a_proc_stat_without_btime_raises_rather_than_guessing(linux, monkeypatch, tmp_path):
-    stat = tmp_path / "stat"
-    stat.write_text("cpu  1 2 3\n")
-    monkeypatch.setattr(clock, "PROC_STAT", stat)
-    with pytest.raises(RuntimeError, match="btime"):
+def test_a_malformed_boot_id_raises_rather_than_guessing(linux, monkeypatch, tmp_path):
+    bid = tmp_path / "boot_id"
+    bid.write_text("\n")
+    monkeypatch.setattr(clock, "BOOT_ID", bid)
+    with pytest.raises(RuntimeError, match="boot_id"):
         clock.boot_time()
+
+
+# -- procs.start_time: ps lstart -> /proc/<pid>/stat starttime ---------------------------------
+# lstart is boot time + ticks, rendered on the wall clock: a WSL clock step moved one live
+# supervisor from 20:44:49 to 20:44:51, health called it gone and restarted it every minute.
+
+def test_start_time_is_proc_stat_ticks_on_linux(linux, monkeypatch, tmp_path):
+    from ilk2 import procs
+    (tmp_path / "42").mkdir()
+    rest = "S 1 42 42 0 -1 4194304 1 0 0 0 9 2 0 0 20 0 1 0 1492717 29880320 5510"
+    (tmp_path / "42" / "stat").write_text(f"42 (py thon) x) {rest}")  # ')' and ' ' in comm
+    monkeypatch.setattr(procs, "PROC", tmp_path)
+    _no_subprocess(procs, monkeypatch)
+    assert procs.start_time(42) == "ticks:1492717"
+    assert procs.is_same_process(42, "ticks:1492717")
+    assert procs.start_time(43) is None  # gone
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="live Linux check")
+def test_live_identity_ignores_the_wall_clock(monkeypatch):
+    """Identity read with the wall clock moved a day still matches: it never consults it."""
+    from ilk2 import procs
+    clock.boot_time.cache_clear()
+    pid, start, boot = os.getpid(), procs.start_time(os.getpid()), clock.boot_time()
+    monkeypatch.setattr(time, "time", lambda: 86400.0)
+    clock.boot_time.cache_clear()
+    assert procs.is_same_process(pid, start)
+    assert clock.boot_time() == boot
+    other = subprocess.run([sys.executable, "-c", "from ilk2 import clock; print(clock.boot_time())"],
+                           capture_output=True, text=True, check=True).stdout.strip()
+    assert int(other) == boot  # one value per boot, across processes
+    clock.boot_time.cache_clear()
 
 
 # -- supervisor.free_memory: vm_stat -> /proc/meminfo MemAvailable ----------------------------
@@ -108,6 +144,8 @@ def test_install_writes_and_enables_systemd_units_on_linux(ilk, linux, monkeypat
     sup = (tmp_path / "units" / release.SUPERVISOR_UNIT).read_text()
     assert f"ExecStart={py} -m ilk2 supervise" in sup
     assert "Restart=always" in sup and "WantedBy=default.target" in sup  # launchd KeepAlive
+    # a supervisor restart (health, upgrade) leaves the drivers running, as kickstart -k does
+    assert "KillMode=process" in sup
     assert f"Environment=ILK2_HOME={os.environ['ILK2_HOME']}" in sup
     hs = (tmp_path / "units" / release.HEALTH_UNIT).read_text()
     assert f"ExecStart={py} -m ilk2 health" in hs and "Type=oneshot" in hs
@@ -279,7 +317,7 @@ def test_an_unreaped_zombie_is_not_the_same_process_on_linux(linux, monkeypatch,
     monkeypatch.setattr(procs, "PROC", tmp_path)
     _no_subprocess(procs, monkeypatch)
     assert procs.start_time(77) is None
-    assert not procs.is_same_process(77, "Tue Dec  8 20:09:24 2026")
+    assert not procs.is_same_process(77, "ticks:1492717")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="live Linux check")
@@ -301,8 +339,6 @@ def test_live_a_zombie_child_reads_as_gone():
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="live Linux check")
 def test_live_boot_time_and_free_memory_on_this_linux_host():
     clock.boot_time.cache_clear()
-    bt = clock.boot_time()
-    with open("/proc/uptime") as f:
-        up = float(f.read().split()[0])
-    assert abs((time.time() - up) - bt) < 5
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        assert clock.boot_time() == clock.linux_boot_id(f.read())
     assert supervisor.free_memory() > 0
