@@ -134,3 +134,24 @@ def set_accepted_head(s: Store, root: str, sha: str) -> None:
     with s.tx() as c:
         c.execute("UPDATE root_leases SET accepted_head = ?, expected_head = ?, updated_at = ? "
                   "WHERE root = ?", (sha, sha, clock.wall(), root))
+
+
+def gc_claim(s: Store, root: str) -> int | None:
+    """Take a finished ilk2-made root away before removing it: released -> reclaimed, by the
+    same compare-and-set an acquire uses, so a consumer cannot acquire a root mid-removal
+    (Codex re-review, Oct 25). None when it is not released. Such roots are named per batch
+    and never reused, so `reclaimed` is terminal unless the removal fails (gc_unclaim)."""
+    row = get(s, root)
+    if row is not None and row["holder"] == "reclaimed":
+        return row["generation"]  # a pass that crashed after claiming: finish its removal
+    if row is None or row["holder"] != "released":
+        return None
+    try:
+        return _cas(s, root, row["generation"], {"released"}, "reclaimed", "ilk2", expiry_wall=None)
+    except Conflict:
+        return None
+
+
+def gc_unclaim(s: Store, root: str, generation: int) -> int:
+    """The removal failed and the root is still there: give it back."""
+    return _cas(s, root, generation, {"reclaimed"}, "released", "ilk2", expiry_wall=None)

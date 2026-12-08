@@ -27,14 +27,16 @@ class GitError(RuntimeError):
 NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
 
 
-def git(root: Path, *args: str, env: dict | None = None, check: bool = True) -> str:
+def git(root: Path, *args: str, env: dict | None = None, check: bool = True,
+        timeout: float | None = None) -> str:
     e = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
     e.update(env or {})
     p = subprocess.run(["git", *NO_HOOKS, "-C", str(root), *args], capture_output=True, text=True,
-                       env=e)
+                       env=e, **({"timeout": timeout} if timeout is not None else {}))
     if check and p.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {p.stderr.strip()[:500]}")
     return p.stdout.strip()
+
 
 
 def head(root: Path) -> str:
@@ -223,3 +225,14 @@ def is_ancestor(root: Path, a: str, b: str) -> bool:
     """True if commit a is an ancestor of (or equal to) commit b."""
     return subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", a, b],
                           capture_output=True).returncode == 0
+
+
+def start_remove_worktree(repo: Path, path: Path) -> subprocess.Popen:
+    """`remove_worktree` as a child the caller waits for itself (Supervisor.remove), in its own
+    session so it can be stopped as a group. A killed `git worktree remove` is safe to run
+    again: what it deleted stays deleted, the tree stays registered and not prunable, and the
+    next run exits 0."""
+    e = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
+    return subprocess.Popen(["git", *NO_HOOKS, "-C", str(repo), "worktree", "remove", "--force",
+                             str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=e, start_new_session=True)
