@@ -75,8 +75,64 @@ def test_missing_or_invalid_report_never_hides_a_missing_runner(monkeypatch, tmp
 
 @pytest.mark.parametrize("adapter", ["pytest", "vitest"])
 def test_empty_valid_report_cannot_pass_on_nothing(monkeypatch, tmp_path, adapter):
-    result = _run_owned_report(monkeypatch, tmp_path, adapter, _report([]), rc=0)
+    result = _run_owned_report(monkeypatch, tmp_path, adapter, _report([]), rc=0,
+                               output="test output")
     assert (result.outcome, result.reason) == ("fail", "no-tests")
+
+
+@pytest.mark.parametrize("adapter", ["pytest", "vitest"])
+def test_empty_report_with_runner_words_is_a_missing_runner(monkeypatch, tmp_path, adapter):
+    """A report that measured nothing does not outrank runner words: a tool that was
+    missing before collection (a setup step that shells out) stays runner-not-found."""
+    result = _run_owned_report(monkeypatch, tmp_path, adapter, _report([]), rc=1)
+    assert (result.outcome, result.reason) == ("unmeasured", "runner-not-found")
+
+
+@pytest.mark.parametrize("adapter", ["pytest", "vitest"])
+def test_a_collection_error_alone_outranks_runner_words(monkeypatch, tmp_path, adapter):
+    payload = {"tests": [], "collect_errors": [
+        {"nodeid": "test_case.py", "message": "command not found", "type": "CollectError"}]}
+    result = _run_owned_report(monkeypatch, tmp_path, adapter, payload)
+    assert result.outcome == "fail", result
+    assert set(result.failures) == {"test_case.py::<collect>"}
+
+
+_GOOD = {"nodeid": "t::x", "outcome": "failed"}
+
+
+@pytest.mark.parametrize("adapter", ["pytest", "vitest"])
+@pytest.mark.parametrize("payload", [
+    [1, 2],                                                          # not an object
+    {"tests": {}, "collect_errors": []},                             # tests not a list
+    {"tests": [_GOOD], "collect_errors": {}},                        # errors not a list
+    {"tests": [_GOOD]},                                              # errors missing
+    {"tests": [{"nodeid": "t::x", "outcome": "boom"}], "collect_errors": []},
+    {"tests": [{"nodeid": 7, "outcome": "failed"}], "collect_errors": []},
+    {"tests": [{"outcome": "failed"}], "collect_errors": []},
+    {"tests": [_GOOD], "collect_errors": ["bad"]},
+    {"tests": [_GOOD], "collect_errors": [{"message": "no nodeid"}]},
+    {"tests": [_GOOD], "collect_errors": [{"nodeid": 3}]},
+    {"tests": [_GOOD], "collect_errors": [], "collected": -1},
+    {"tests": [_GOOD], "collect_errors": [], "collected": True},
+    {"tests": [_GOOD], "collect_errors": [], "collected": "1"},
+])
+def test_each_invalid_shape_leaves_runner_words_in_charge(monkeypatch, tmp_path, adapter, payload):
+    result = _run_owned_report(monkeypatch, tmp_path, adapter, payload)
+    assert (result.outcome, result.reason) == ("unmeasured", "runner-not-found")
+
+
+def test_real_producer_shapes_are_valid():
+    """Both producers' actual shapes, including pytest's root collect report (nodeid "")
+    and vitest's extra `unhandled` key."""
+    pytest_empty = {"exitstatus": 5, "collected": 0, "tests": [], "collect_errors": []}
+    pytest_root = {"exitstatus": 2, "collected": 0, "tests": [], "collect_errors": [
+        {"nodeid": "", "type": None, "message": "boom", "frames": []}]}
+    vitest = {"tests": [{"nodeid": "a.test.ts::x", "outcome": "skipped", "message": "",
+                         "type": None, "frames": [], "duration": 0}],
+              "collect_errors": [{"nodeid": "b.test.ts", "message": "", "type": "CollectError",
+                                  "frames": []}], "unhandled": ["e"], "collected": 1}
+    for payload in (pytest_empty, pytest_root, vitest):
+        assert gates._valid_report_data(payload) is payload
 
 
 @pytest.mark.parametrize("adapter", ["pytest", "vitest"])

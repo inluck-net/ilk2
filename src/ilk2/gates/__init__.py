@@ -208,7 +208,7 @@ def run_pytest(gate: Gate, root: Path, env: dict[str, str], spec: str, workdir: 
         run.outcome, run.reason, run.transient = "unmeasured", f"gate cap {gate.cap_s}s hit", True
         return run
     data = _valid_report(report) if rc not in (126, 127) else None
-    if rc in (126, 127) or (data is None and re.search(r"No module named pytest|command not found", out)):
+    if rc in (126, 127) or (_report_is_silent(data) and re.search(r"No module named pytest|command not found", out)):
         run.outcome, run.reason = "unmeasured", "runner-not-found"
         return run
     if rc is not None and rc < 0:
@@ -223,6 +223,11 @@ def _valid_report(report: Path) -> dict | None:
         data = json.loads(report.read_text())
     except (OSError, ValueError, UnicodeError):
         return None
+    return _valid_report_data(data)
+
+
+def _valid_report_data(data: object) -> dict | None:
+    """The parsed report itself if it has the shape both producers write, else None."""
     if not isinstance(data, dict):
         return None
     tests, errors = data.get("tests"), data.get("collect_errors")
@@ -238,6 +243,16 @@ def _valid_report(report: Path) -> dict | None:
     if type(data.get("collected", 0)) is not int or data.get("collected", 0) < 0:
         return None
     return data
+
+
+def _report_is_silent(data: dict | None) -> bool:
+    """No valid report, or one that measured nothing (no tests, no collection errors).
+
+    Runner words in the output decide only then: a report with a test or a collection
+    error has measured something, and outranks words a test printed (#27); an empty one
+    may be a run whose tool was missing before any test was collected.
+    """
+    return data is None or not data["tests"] and not data["collect_errors"]
 
 
 def _classify(run: GateRun, data: dict | None, rc: int | None, out: str, gate: Gate, root: Path) -> GateRun:
@@ -289,7 +304,7 @@ def run_vitest(gate: Gate, root: Path, env: dict[str, str], spec: str, workdir: 
         run.outcome, run.reason, run.transient = "unmeasured", f"gate cap {gate.cap_s}s hit", True
         return run
     data = _valid_report(report) if rc not in (126, 127) else None
-    if rc in (126, 127) or (data is None and "command not found" in out):
+    if rc in (126, 127) or (_report_is_silent(data) and "command not found" in out):
         run.outcome, run.reason = "unmeasured", "runner-not-found"
         return run
     if rc is not None and rc < 0:
