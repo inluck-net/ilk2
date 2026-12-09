@@ -207,18 +207,41 @@ def run_pytest(gate: Gate, root: Path, env: dict[str, str], spec: str, workdir: 
     if capped:
         run.outcome, run.reason, run.transient = "unmeasured", f"gate cap {gate.cap_s}s hit", True
         return run
-    if rc in (126, 127) or re.search(r"No module named pytest|command not found", out):
+    data = _valid_report(report) if rc not in (126, 127) else None
+    if rc in (126, 127) or (data is None and re.search(r"No module named pytest|command not found", out)):
         run.outcome, run.reason = "unmeasured", "runner-not-found"
         return run
     if rc is not None and rc < 0:
         run.outcome, run.reason, run.transient = "unmeasured", f"killed by signal {-rc}", True
         return run
-    return _classify(run, report, rc, out, gate, root)
+    return _classify(run, data, rc, out, gate, root)
 
 
-def _classify(run: GateRun, report: Path, rc: int | None, out: str, gate: Gate, root: Path) -> GateRun:
+def _valid_report(report: Path) -> dict | None:
+    """A normalized test report, never a mere file or words printed by a test."""
+    try:
+        data = json.loads(report.read_text())
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tests, errors = data.get("tests"), data.get("collect_errors")
+    if not isinstance(tests, list) or not isinstance(errors, list):
+        return None
+    outcomes = {"passed", "xpassed", "failed", "error", "skipped", "xfailed"}
+    if any(not isinstance(t, dict) or not isinstance(t.get("nodeid"), str)
+           or t.get("outcome") not in outcomes for t in tests):
+        return None
+    if any(not isinstance(e, dict) or "nodeid" not in e
+           or e["nodeid"] is not None and not isinstance(e["nodeid"], str) for e in errors):
+        return None
+    if type(data.get("collected", 0)) is not int or data.get("collected", 0) < 0:
+        return None
+    return data
+
+
+def _classify(run: GateRun, data: dict | None, rc: int | None, out: str, gate: Gate, root: Path) -> GateRun:
     """Shared §2.5.5 classification of a report written by ilk2's pytest plugin or vitest reporter."""
-    data = json.loads(report.read_text()) if report.exists() else None
     if data is None:
         run.outcome = "unmeasured"
         run.reason = "usage-error" if rc == 4 else f"harness-error (exit {rc}, no report)"
@@ -265,7 +288,8 @@ def run_vitest(gate: Gate, root: Path, env: dict[str, str], spec: str, workdir: 
     if capped:
         run.outcome, run.reason, run.transient = "unmeasured", f"gate cap {gate.cap_s}s hit", True
         return run
-    if rc in (126, 127) or "command not found" in out:
+    data = _valid_report(report) if rc not in (126, 127) else None
+    if rc in (126, 127) or (data is None and "command not found" in out):
         run.outcome, run.reason = "unmeasured", "runner-not-found"
         return run
     if rc is not None and rc < 0:
@@ -275,7 +299,7 @@ def run_vitest(gate: Gate, root: Path, env: dict[str, str], spec: str, workdir: 
         run.outcome = "fail" if gate.declares_tests else "uncovered"
         run.reason = "no-tests"
         return run
-    return _classify(run, report, rc, out, gate, root)
+    return _classify(run, data, rc, out, gate, root)
 
 
 TAKES_VALUE = {"-k", "-m", "-p", "-c", "--deselect", "--rootdir", "-o", "--junitxml",
