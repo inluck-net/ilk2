@@ -52,16 +52,35 @@ class GcDeadlineTests(unittest.TestCase):
             heartbeat()
             beats.append(self.s.one("SELECT tick_mono FROM supervisor WHERE id=1")["tick_mono"])
 
+        # This test measures a running removal, not inventory latency. Capture
+        # real inventory before timing and replace only that exact subprocess;
+        # _GcPass still checks its budget and parses/caches the real porcelain.
+        # The separate inventory-timeout/fairness test below stays independent.
+        inventory_args = ("worktree", "list", "--porcelain", "-z")
+        real_gitops = gitops.git
+        inventory = real_gitops(self.repo, *inventory_args)
+        seeded_hits = []
+
+        def seeded_inventory(repo, *args, **kwargs):
+            if Path(repo) == self.repo and args == inventory_args:
+                seeded_hits.append(1)
+                return inventory
+            return real_gitops(repo, *args, **kwargs)
+
         started = time.monotonic()
-        with patch.dict(os.environ, {"PATH": str(shim_dir) + os.pathsep + os.environ["PATH"]}), \
+        with patch.object(gitops, "git", seeded_inventory), \
+             patch.dict(os.environ, {"PATH": str(shim_dir) + os.pathsep + os.environ["PATH"]}), \
              patch.object(supervisor, "GC_PASS_BUDGET", 0.8), \
              patch.object(supervisor, "GC_HEARTBEAT_S", 0.01), \
              patch.object(sp, "heartbeat", observe_heartbeat):
             sp.gc_worktrees()
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 1.5, f"one 0.8s pass spent {elapsed:.3f}s in slow git")
+        self.assertEqual(len(seeded_hits), 1, "the exact seeded inventory seam must be used")
         removals = calls.read_text().splitlines() if calls.exists() else []
         self.assertLessEqual(len(removals), 1, "a spent pass started another removal")
+        self.assertEqual(len(removals), 1,
+                         "one removal must start for this test to measure its deadline")
         self.assertTrue(beats, "a bounded removal must keep the existing heartbeat")
         self.assertEqual(beats, sorted(beats))
         with self.assertRaises(ProcessLookupError):
