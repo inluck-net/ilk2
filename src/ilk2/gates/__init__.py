@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from ..plans import Gate
+from ..plans import Gate, safe_cwd
 from . import vitest
 from .fingerprint import FINGERPRINT_VERSION, fingerprint, is_timeout_class, normalize_message
 
@@ -182,7 +182,39 @@ def _split_missing(command: list[str], cwd: Path, exists=None) -> tuple[list[str
     return kept, missing
 
 
+def cwd_refusal(gate: Gate, root: Path) -> str | None:
+    """Why the gate may not run in root/gate.cwd, or None (ilk2#26). Submit checks the base
+    tree; an earlier step may since have committed the member as a symlink (`cli -> .` would
+    run the root suite as the member's), removed it, or replaced it with a file. So every part
+    must be a real directory inside the root, read when the gate runs."""
+    if gate.cwd == ".":
+        return None
+    rel, why = safe_cwd(gate.cwd)
+    if why:
+        return f"cwd {gate.cwd!r} {why}"
+    here = Path(root)
+    for part in rel.split("/"):
+        here = here / part
+        if here.is_symlink():
+            return f"cwd {gate.cwd!r} passes through the symlink {str(here.relative_to(root))!r}"
+        if not here.is_dir():
+            return f"cwd {gate.cwd!r} is {'not a directory' if here.exists() else 'missing'}"
+    if not here.resolve().is_relative_to(Path(root).resolve()):
+        return f"cwd {gate.cwd!r} resolves outside the root"
+    return None
+
+
+def _refused(gate: Gate, spec: str, root: Path) -> GateRun | None:
+    why = cwd_refusal(gate, root)
+    if why is None:
+        return None
+    return GateRun(gate=gate.name, spec_version=spec, outcome="unmeasured", reason=f"cwd-refused: {why}")
+
+
 def run_pytest(gate: Gate, root: Path, env: dict[str, str], spec: str, workdir: Path) -> GateRun:
+    refused = _refused(gate, spec, root)
+    if refused:
+        return refused
     cwd = root / gate.cwd
     cmd, missing = _split_missing(gate.command, cwd)
     run = GateRun(gate=gate.name, spec_version=spec, outcome="pass", missing_paths=missing)
@@ -293,6 +325,9 @@ def _classify(run: GateRun, data: dict | None, rc: int | None, out: str, gate: G
 
 
 def run_vitest(gate: Gate, root: Path, env: dict[str, str], spec: str, workdir: Path) -> GateRun:
+    refused = _refused(gate, spec, root)
+    if refused:
+        return refused
     cwd = root / gate.cwd
     run = GateRun(gate=gate.name, spec_version=spec, outcome="pass")
     workdir.mkdir(parents=True, exist_ok=True)
@@ -375,6 +410,9 @@ def run_shell(gate: Gate, root: Path, env: dict[str, str], spec: str, workdir: P
     """A check with plain exit-code meaning (lint, type check, build; §2.5.1). It reports one
     pseudo-test, `<gate>::<exit>`, so a red result is a failure the judge can see. It must be
     green at the base: the driver blocks the batch if it is not."""
+    refused = _refused(gate, spec, root)
+    if refused:
+        return refused
     run = GateRun(gate=gate.name, spec_version=spec, outcome="pass")
     workdir.mkdir(parents=True, exist_ok=True)
     env = dict(env)

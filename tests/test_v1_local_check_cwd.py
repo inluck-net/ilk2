@@ -209,3 +209,114 @@ def test_submit_help_advertises_the_capability(capsys):
         cli.main(["--api-version", "1", "submit", "--help"])
     assert e.value.code == 0
     assert "v1-local-checks-cwd" in capsys.readouterr().out
+
+
+# -- review of #29: shapes that were still dropped, run-time cwd, amend, help width -------------
+
+@pytest.mark.parametrize("line", ["  timeout: 900", "timeout: 900", "  cwd: cli", "cwd: cli"])
+def test_a_field_line_not_indented_under_its_item_is_a_problem(line):
+    # The old reader honoured `timeout:` on the next line at any indent; the first rewrite
+    # silently dropped it (600) and the same for cwd.
+    probs = _problems(_step(f'  - command: python3 -c "pass"\n{line}\n'))
+    key = line.split(":")[0].strip()
+    assert any(f"{key!r}" in p and "not indented under" in p for p in probs), probs
+
+
+@pytest.mark.parametrize("line", ['    "cwd": cli', "    cwd : cli", "    'timeout': 900",
+                                  "    timeout : 900"])
+def test_a_quoted_or_spaced_field_key_is_a_problem(line):
+    probs = _problems(_step(f'  - command: python3 -c "pass"\n{line}\n'))
+    assert any("field key" in p for p in probs), probs
+
+
+@pytest.mark.parametrize("item", ["  - cwd: cli\n", "  - timeout: 900\n    cwd: cli\n",
+                                  '  - "command": python3 -c pass\n'])
+def test_an_item_with_check_fields_but_no_command_is_a_problem(item):
+    probs = _problems(_step('  - command: python3 -c "pass"\n' + item))
+    assert any("local check" in p or "field key" in p for p in probs), probs
+
+
+def test_a_frontmatter_field_line_at_column_zero_is_a_problem():
+    text = ("---\nplan: pw\nlocal_checks:\n  - command: python3 -c pass\ncwd: cli\n"
+            "scope_paths:\n  - \"a.py\"\n---\n\n## Steps\n\n### Step 0\n\nDo it.\n")
+    assert any("'cwd'" in p and "not indented under" in p for p in _problems(text))
+
+
+def _gate_env(ilk) -> dict:
+    return {"PATH": f"{PY_BIN}:/usr/bin:/bin", "HOME": str(ilk.tmp)}
+
+
+@pytest.mark.parametrize("adapter,command", [
+    ("shell", ["python3", "-c", "pass"]),
+    ("pytest", ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"])])
+def test_a_cwd_that_became_a_symlink_is_refused_when_the_gate_runs(ilk, adapter, command):
+    # An earlier step may commit `cli` as a symlink to `.`: the member gate would run the root.
+    from ilk2 import gates
+    root = ilk.tmp / "root"
+    (root / "tests").mkdir(parents=True)
+    (root / "tests" / "test_root.py").write_text("def test_root():\n    pass\n")
+    (root / "real").mkdir()
+    (root / "afile").write_text("x")
+    os.symlink(".", root / "cli")
+    os.symlink(str(ilk.tmp), root / "out")
+    for cwd in ("cli", "out", "nope", "afile", "cli/real"):
+        g = plans.Gate(name="m", adapter=adapter, command=command, cwd=cwd,
+                       declares_tests=adapter != "shell", from_v1=True)
+        r = gates.measure(g, root, _gate_env(ilk), ilk.tmp / "work")
+        assert r.outcome == "unmeasured" and r.reason.startswith("cwd-refused"), (cwd, r.outcome, r.reason)
+    ok = plans.Gate(name="m", adapter="shell", command=["python3", "-c", "pass"], cwd="real",
+                    declares_tests=False, from_v1=True)
+    assert gates.measure(ok, root, _gate_env(ilk), ilk.tmp / "work").outcome == "pass"
+
+
+def test_submit_help_keeps_the_marker_whole_in_a_narrow_terminal(capsys, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "20")
+    with pytest.raises(SystemExit):
+        cli.main(["--api-version", "1", "submit", "--help"])
+    assert "v1-local-checks-cwd" in capsys.readouterr().out
+
+
+def test_an_amendment_gets_the_base_tree_cwd_check(ilk):
+    _member_repo(ilk)
+    os.symlink("..", ilk.repo / "up")
+    ilk.git(ilk.repo, "add", "up")
+    ilk.git(ilk.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "link")
+    bid = batches.submit(ilk.s, "proj", plans.BatchSpec(plans=[plans.parse_v1_subplan(
+        _step("  - command: python3 -c pass\n    cwd: cli\n"))]))
+    v = ilk.s.get("batches", bid)["version"]
+    sid = ilk.s.one("SELECT id FROM steps WHERE batch_id = ?", bid)["id"]
+    bad = [{"name": "x", "command": ["python3", "-c", "pass"], "cwd": "up", "declares_tests": False}]
+    for op in ({"op": "replace", "step": sid, "gates": bad},
+               {"op": "add", "plan": "member", "title": "t", "instructions": "x", "gates": bad},
+               {"op": "add_plan", "slug": "fix", "steps": [{"instructions": "x", "gates": bad}]}):
+        with pytest.raises(batches.SubmitRejected, match="symlink"):
+            batches.amend(ilk.s, bid, [op], expect_version=v)
+
+
+def test_a_dot_leading_member_resolves_its_own_package_json(ilk):
+    # resolve_scripts read `rel.lstrip('./')`: `.tools/package.json` became `tools/package.json`.
+    _member_repo(ilk, {
+        ".tools/package.json": json.dumps({"scripts": {"test": "python -m pytest -q dot"}}),
+        "tools/package.json": json.dumps({"scripts": {"test": "python -m pytest -q plain"}})})
+    spec = plans.BatchSpec(plans=[plans.parse_v1_subplan(_step("  - command: npm test\n    cwd: .tools\n"))])
+    batches.resolve_scripts(spec, ilk.repo, gitops.rev(ilk.repo, "HEAD"))
+    (g,) = spec.plans[0].steps[0].gates
+    assert (g.cwd, g.adapter, g.command[-1]) == (".tools", "pytest", "dot")
+
+
+def test_an_empty_json_cwd_is_refused_by_both_checks(ilk):
+    ilk.make_repo()
+    spec = plans.from_dict({"plans": [{"slug": "p", "steps": [{"instructions": "x", "gates": [
+        {"name": "g", "command": ["python3", "-c", "pass"], "cwd": "", "declares_tests": False}]}]}]})
+    assert any("is empty" in p for p in plans.check(spec))
+    assert any("is empty" in p for p in batches.cwd_problems(spec, ilk.repo, gitops.rev(ilk.repo, "HEAD")))
+
+
+@pytest.mark.parametrize("ind", ["|", "|-", ">"])
+def test_a_block_scalar_command_is_refused_by_name_and_its_timeout_stays_attached(ind):
+    # 6 of 1792 local V1 plan files: `command: |` then an indented script then `timeout:`. The
+    # old reader ran argv ['|']; say what is wrong instead of blaming the timeout's indent.
+    probs = _problems(_step(f"  - command: {ind}\n      set -e\n      x: y\n      echo ok\n"
+                            "    timeout: 90\n"))
+    assert any("block scalar" in p for p in probs), probs
+    assert not any("not indented under" in p for p in probs), probs

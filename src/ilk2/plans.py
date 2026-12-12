@@ -209,8 +209,11 @@ def _frontmatter(text: str) -> dict:
 
 V1_CHECK_FIELDS = ("command", "cwd", "timeout")
 # A YAML list item that opens with a key, and the deeper-indented `key:` lines that continue it
-_ITEM = re.compile(r"^([ \t]*)-[ \t]*([A-Za-z_][\w-]*):(.*)$")
-_FIELD = re.compile(r"^([ \t]+)([A-Za-z_][\w-]*):(.*)$")
+# A key: plain, or quoted / spaced before the colon (read so it can be refused, never skipped)
+_KEY = r"""(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|([A-Za-z_][\w-]*))([ \t]*):"""
+_BLOCK_SCALAR = re.compile(r"^[ \t]*[|>][+-]?[0-9]?[+-]?[ \t]*(?:#.*)?$")
+_ITEM = re.compile(rf"^([ \t]*)-[ \t]*{_KEY}(.*)$")
+_FIELD = re.compile(rf"^([ \t]*){_KEY}(.*)$")
 _SCALAR = re.compile(r"""[ \t]*(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\n]*?))[ \t]*$""")
 
 
@@ -244,30 +247,53 @@ def safe_cwd(cwd: str) -> tuple[str | None, str | None]:
     return posixpath.normpath(cwd), None
 
 
-def _items(block: str) -> list[tuple[int, list[tuple[str, str]]]]:
-    """Key-opening list items of a block: (line number, [(key, raw value), ...]). A blank or
-    comment line inside an item is skipped; any other line ends it."""
+def _keycol(m: re.Match) -> int:
+    """The column an _ITEM/_FIELD match's key starts at."""
+    return next(m.start(g) for g in (2, 3, 4) if m.group(g) is not None)
+
+
+def _key(m: re.Match) -> tuple[str, bool]:
+    """(key, written plainly) of an _ITEM/_FIELD match."""
+    dq, sq, plain, space = m.group(2), m.group(3), m.group(4), m.group(5)
+    return (dq or sq or plain), bool(plain) and not space
+
+
+def _items(block: str) -> tuple[list[tuple[int, list[tuple[str, bool, str]]]], list[tuple[int, str]]]:
+    """Key-opening list items of a block, [(line, [(key, plain, raw value), ...])], and the
+    check-field lines that belong to no item, [(line, key)]. A blank or comment line inside an
+    item is skipped; a field line indented deeper than the item's dash continues it; any other
+    line ends it. A check field at the dash's indent or shallower is not the item's: YAML would
+    not read it as one, and silently dropping it ran the check at the root with 600 s."""
     lines = block.splitlines()
-    out, i = [], 0
+    items, orphans, i = [], [], 0
     while i < len(lines):
         m = _ITEM.match(lines[i])
         if not m:
+            f = _FIELD.match(lines[i])
+            if f and _key(f)[0] in V1_CHECK_FIELDS:
+                orphans.append((i + 1, _key(f)[0]))
             i += 1
             continue
-        indent, fields, start = len(m.group(1).expandtabs()), [(m.group(2), m.group(3))], i
+        indent, start = len(m.group(1).expandtabs()), i
+        fields = [(*_key(m), m.group(6))]
+        # A block scalar's (`|`, `>-`) content is every deeper line after its key: skipped
+        # here, so a field after it stays the item's; _block_gates refuses the command.
+        content = _keycol(m) if _BLOCK_SCALAR.match(m.group(6)) else None
         i += 1
         while i < len(lines):
             ln = lines[i]
-            if not ln.strip() or ln.lstrip().startswith("#"):
+            col = len(ln) - len(ln.lstrip())
+            if not ln.strip() or ln.lstrip().startswith("#") or (content is not None and col > content):
                 i += 1
                 continue
             f = _FIELD.match(ln)
             if not f or len(f.group(1).expandtabs()) <= indent:
                 break
-            fields.append((f.group(2), f.group(3)))
+            fields.append((*_key(f), f.group(6)))
+            content = _keycol(f) if _BLOCK_SCALAR.match(f.group(6)) else None
             i += 1
-        out.append((start, fields))
-    return out
+        items.append((start + 1, fields))
+    return items, orphans
 
 
 def _block_gates(block: str) -> tuple[list[Gate] | None, list[str]]:
@@ -276,10 +302,24 @@ def _block_gates(block: str) -> tuple[list[Gate] | None, list[str]]:
     order; ilk2#26); any other field, a repeated one, an unsafe cwd or a non-integer timeout is a
     problem, never dropped: an ignored `cwd:` ran a workspace member's check at the root."""
     gates, problems, unsplit = [], [], False
-    for start, fields in _items(block):
-        keys = [k for k, _ in fields]
-        if "command" not in keys:
+    items, orphans = _items(block)
+    for line, k in orphans:
+        problems.append(f"local_checks line {line}: field {k!r} is not indented under a check item")
+    for line, fields in items:
+        keys = [k for k, _, _ in fields]
+        checkish = [k for k in keys if k in V1_CHECK_FIELDS]
+        odd = [k for k, plain, _ in fields if not plain and (k in V1_CHECK_FIELDS or "command" in keys)]
+        for k in dict.fromkeys(odd):
+            problems.append(f"local_checks line {line}: field key {k!r} must be written plainly "
+                            f"as `{k}:` (no quotes, no space before the colon)")
+        if not checkish:
             continue  # a prose bullet, not a check
+        if odd:
+            continue  # reported above; not read as a check
+        if "command" not in keys:
+            problems.append(f"local_checks line {line}: a local check item has "
+                            f"{', '.join(dict.fromkeys(checkish))} but no command")
+            continue
         j = len(gates) + int(unsplit)
         where = f"local check {j + 1}"
         for k in sorted({k for k in keys if keys.count(k) > 1}):
@@ -287,7 +327,12 @@ def _block_gates(block: str) -> tuple[list[Gate] | None, list[str]]:
         for k in [k for k in dict.fromkeys(keys) if k not in V1_CHECK_FIELDS]:
             problems.append(f"{where}: unsupported field {k!r} (a V1 local check reads only "
                             f"{', '.join(V1_CHECK_FIELDS)})")
-        val = {k: v for k, v in fields}
+        val = {k: v for k, _, v in fields}
+        if _BLOCK_SCALAR.match(val["command"]):
+            problems.append(f"local_checks line {line}: command is a YAML block scalar "
+                            f"({val['command'].strip()}), which a V1 local check cannot carry; "
+                            "write it on one line, or put the script in a file")
+            continue
         c = _scalar(val["command"], comments=False)
         try:
             cmd = shlex.split(c)
@@ -345,6 +390,9 @@ def _frontmatter_checks(text: str) -> tuple[list[Gate], list[str]]:
     rest = fm[k.end():]
     end = re.search(r"(?m)^\S", rest)  # the next top-level key ends the block
     gates, problems = _block_gates(rest[: end.start()] if end else rest)
+    f = _FIELD.match(rest[end.start():].split("\n", 1)[0]) if end else None
+    if f and _key(f)[0] in V1_CHECK_FIELDS:
+        problems.append(f"field {_key(f)[0]!r} after local_checks is not indented under a check item")
     for g in gates or []:
         g.plan_wide = True
     return gates or [], problems

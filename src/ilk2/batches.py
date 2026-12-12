@@ -191,7 +191,8 @@ def resolve_scripts(spec: plans.BatchSpec, repo: Path, commit: str) -> None:
     from .gates import vitest
 
     def read(rel: str) -> str | None:
-        out = gitops.git(repo, "show", f"{commit}:{rel.lstrip('./')}", check=False)
+        rel = rel[2:] if rel.startswith("./") else rel  # only the prefix: `.tools` is a member
+        out = gitops.git(repo, "show", f"{commit}:{rel}", check=False)
         return out or None
 
     for p in spec.plans:
@@ -222,7 +223,7 @@ def cwd_problems(spec: plans.BatchSpec, repo: Path, commit: str) -> list[str]:
     for p in spec.plans:
         for i, st in enumerate(p.steps):
             for g in st.gates:
-                if g.cwd in (".", ""):
+                if g.cwd == ".":
                     continue
                 _, why = plans.safe_cwd(g.cwd)
                 if why is None:
@@ -752,6 +753,14 @@ def cancel(s: Store, batch_id: str, reason: str, superseded_by: str | None = Non
     s.event("cancelled", {"reason": reason, "superseded_by": superseded_by}, batch_id=batch_id)
 
 
+def _amend_cwd_problems(c, b, spec: plans.BatchSpec) -> list[str]:
+    """cwd_problems for amended gates, read in the batch's base tree like a submit's."""
+    proj = c.execute("SELECT repo_root FROM projects WHERE id = ?", (b["project_id"],)).fetchone()
+    if proj is None or not b["base_commit"]:
+        return []
+    return cwd_problems(spec, Path(proj["repo_root"]), b["base_commit"])
+
+
 def amend(s: Store, batch_id: str, ops: list[dict], *, expect_version: int, actor: str = "human",
           reason: str = "amend") -> int:
     """Amend pending steps (Q3): version-checked against the batch, journalled in an
@@ -781,7 +790,7 @@ def amend(s: Store, batch_id: str, ops: list[dict], *, expect_version: int, acto
                 if "gates" in op:
                     spec = plans.from_dict({"plans": [{"slug": "x", "steps": [
                         {"instructions": "x", "gates": op["gates"]}]}]})
-                    probs = plans.check(spec)
+                    probs = plans.check(spec) + _amend_cwd_problems(c, b, spec)
                     problems += [f"step {op['step']}: {p}" for p in probs]
                     fields["gates"] = dumps([asdict(g) for g in spec.plans[0].steps[0].gates])
                 if fields and not problems:
@@ -793,7 +802,7 @@ def amend(s: Store, batch_id: str, ops: list[dict], *, expect_version: int, acto
                     problems.append(f"plan {op['plan']} is missing or shipped")
                     continue
                 spec = plans.from_dict({"plans": [{"slug": op["plan"], "steps": [op]}]})
-                probs = plans.check(spec)
+                probs = plans.check(spec) + _amend_cwd_problems(c, b, spec)
                 if probs:
                     problems += probs
                     continue
@@ -809,7 +818,7 @@ def amend(s: Store, batch_id: str, ops: list[dict], *, expect_version: int, acto
                 # A whole new plan, e.g. a driver repair plan (§2.5.7); it may name the step it
                 # repairs and sorts before every submitted plan.
                 spec = plans.from_dict({"plans": [{"slug": op["slug"], "steps": op["steps"]}]})
-                probs = plans.check(spec)
+                probs = plans.check(spec) + _amend_cwd_problems(c, b, spec)
                 if c.execute("SELECT 1 FROM plans WHERE batch_id = ? AND slug = ?",
                              (batch_id, op["slug"])).fetchone():
                     probs.append(f"plan {op['slug']} exists")
