@@ -212,6 +212,49 @@ def resolve_scripts(spec: plans.BatchSpec, repo: Path, commit: str) -> None:
                             g.declares_tests = False
 
 
+def cwd_problems(spec: plans.BatchSpec, repo: Path, commit: str) -> list[str]:
+    """A gate's cwd read in the batch base's tree (ilk2#26): a part that is a symlink may leave
+    the repository, so it is refused for every gate. A V1 local check's cwd must also be a
+    directory at the base: a missing or mistyped member would otherwise fail as 'runner not
+    found' or, on an older importer that dropped the field, run the root suite. A JSON gate's
+    directory may be created by an earlier step, so its absence is not refused."""
+    problems, seen = [], {}
+    for p in spec.plans:
+        for i, st in enumerate(p.steps):
+            for g in st.gates:
+                if g.cwd in (".", ""):
+                    continue
+                _, why = plans.safe_cwd(g.cwd)
+                if why is None:
+                    if g.cwd not in seen:
+                        seen[g.cwd] = _tree_kind(repo, commit, g.cwd)
+                    kind, part = seen[g.cwd]
+                    if kind == "symlink":
+                        why = f"passes through the symlink {part!r} at the base"
+                    elif kind != "dir" and g.from_v1:
+                        why = f"is {'not a directory' if kind == 'file' else 'missing'} at the base"
+                if why:
+                    problems.append(f"plan {p.slug} step {i}: gate {g.name}: cwd {g.cwd!r} {why}")
+    return problems
+
+
+def _tree_kind(repo: Path, commit: str, rel: str) -> tuple[str, str]:
+    """('dir' | 'file' | 'symlink' | 'missing', the part that decided it) for a path at commit."""
+    parts = rel.split("/")
+    for n in range(1, len(parts) + 1):
+        sub = "/".join(parts[:n])
+        out = gitops.git(repo, "ls-tree", "-z", commit, "--", sub, check=False)
+        entry = next((e for e in out.split("\0") if e.endswith("\t" + sub)), None)
+        if entry is None:
+            return "missing", sub
+        mode = entry.split(" ", 1)[0]
+        if mode == "120000":
+            return "symlink", sub
+        if mode != "040000":
+            return ("file", sub) if n == len(parts) else ("missing", sub)
+    return "dir", rel
+
+
 def gate_resolutions(spec: plans.BatchSpec, repo: Path, commit: str | None) -> tuple[list[dict], list[str]]:
     """Explain resolved gates and reject target/config mismatches visible at the batch base."""
     from .gates import vitest
@@ -406,7 +449,7 @@ def submit(s: Store, project_id: str, spec: plans.BatchSpec, *, base: str | None
     if base_sha:
         resolve_scripts(spec, repo, base_sha)
         _, gate_problems = gate_resolutions(spec, repo, base_sha)
-        problems += gate_problems
+        problems += gate_problems + cwd_problems(spec, repo, base_sha)
     problems += translate_v1_tooling(spec, cfg)
     plans.merge_v1_ceremony(spec)
     problems += plans.check(spec, root=root or repo, path_dirs=cfg.path_prelude)

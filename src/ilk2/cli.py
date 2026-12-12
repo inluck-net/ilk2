@@ -265,7 +265,9 @@ def main(argv: list[str] | None = None) -> int:
                      help="inventory: what on this host still resolves into V1 (docs/07 §7.4.0)")
     v1p.add_argument("--apply", action="store_true", help="act; without it, report only")
 
-    sm = sub.add_parser("submit")
+    sm = sub.add_parser(
+        "submit", epilog="capabilities: v1-local-checks-cwd (a V1 local_checks item reads "
+        "command, cwd and timeout; any other field is refused; ilk2#26)")
     sm.add_argument("file")
     sm.add_argument("--project", required=True)
     sm.add_argument("--priority", type=int, default=0)
