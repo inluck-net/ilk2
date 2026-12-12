@@ -191,7 +191,8 @@ def resolve_scripts(spec: plans.BatchSpec, repo: Path, commit: str) -> None:
     from .gates import vitest
 
     def read(rel: str) -> str | None:
-        out = gitops.git(repo, "show", f"{commit}:{rel.lstrip('./')}", check=False)
+        rel = rel[2:] if rel.startswith("./") else rel  # only the prefix: `.tools` is a member
+        out = gitops.git(repo, "show", f"{commit}:{rel}", check=False)
         return out or None
 
     for p in spec.plans:
@@ -210,6 +211,49 @@ def resolve_scripts(spec: plans.BatchSpec, repo: Path, commit: str) -> None:
                             # shell test gate (gh-resolve on rezmac kira-live, Oct 14, run
                             # a564c9f5). A JSON spec's test gate is still refused (§2.5.1).
                             g.declares_tests = False
+
+
+def cwd_problems(spec: plans.BatchSpec, repo: Path, commit: str) -> list[str]:
+    """A gate's cwd read in the batch base's tree (ilk2#26): a part that is a symlink may leave
+    the repository, so it is refused for every gate. A V1 local check's cwd must also be a
+    directory at the base: a missing or mistyped member would otherwise fail as 'runner not
+    found' or, on an older importer that dropped the field, run the root suite. A JSON gate's
+    directory may be created by an earlier step, so its absence is not refused."""
+    problems, seen = [], {}
+    for p in spec.plans:
+        for i, st in enumerate(p.steps):
+            for g in st.gates:
+                if g.cwd == ".":
+                    continue
+                _, why = plans.safe_cwd(g.cwd)
+                if why is None:
+                    if g.cwd not in seen:
+                        seen[g.cwd] = _tree_kind(repo, commit, g.cwd)
+                    kind, part = seen[g.cwd]
+                    if kind == "symlink":
+                        why = f"passes through the symlink {part!r} at the base"
+                    elif kind != "dir" and g.from_v1:
+                        why = f"is {'not a directory' if kind == 'file' else 'missing'} at the base"
+                if why:
+                    problems.append(f"plan {p.slug} step {i}: gate {g.name}: cwd {g.cwd!r} {why}")
+    return problems
+
+
+def _tree_kind(repo: Path, commit: str, rel: str) -> tuple[str, str]:
+    """('dir' | 'file' | 'symlink' | 'missing', the part that decided it) for a path at commit."""
+    parts = rel.split("/")
+    for n in range(1, len(parts) + 1):
+        sub = "/".join(parts[:n])
+        out = gitops.git(repo, "ls-tree", "-z", commit, "--", sub, check=False)
+        entry = next((e for e in out.split("\0") if e.endswith("\t" + sub)), None)
+        if entry is None:
+            return "missing", sub
+        mode = entry.split(" ", 1)[0]
+        if mode == "120000":
+            return "symlink", sub
+        if mode != "040000":
+            return ("file", sub) if n == len(parts) else ("missing", sub)
+    return "dir", rel
 
 
 def gate_resolutions(spec: plans.BatchSpec, repo: Path, commit: str | None) -> tuple[list[dict], list[str]]:
@@ -406,7 +450,7 @@ def submit(s: Store, project_id: str, spec: plans.BatchSpec, *, base: str | None
     if base_sha:
         resolve_scripts(spec, repo, base_sha)
         _, gate_problems = gate_resolutions(spec, repo, base_sha)
-        problems += gate_problems
+        problems += gate_problems + cwd_problems(spec, repo, base_sha)
     problems += translate_v1_tooling(spec, cfg)
     plans.merge_v1_ceremony(spec)
     problems += plans.check(spec, root=root or repo, path_dirs=cfg.path_prelude)
@@ -709,6 +753,14 @@ def cancel(s: Store, batch_id: str, reason: str, superseded_by: str | None = Non
     s.event("cancelled", {"reason": reason, "superseded_by": superseded_by}, batch_id=batch_id)
 
 
+def _amend_cwd_problems(c, b, spec: plans.BatchSpec) -> list[str]:
+    """cwd_problems for amended gates, read in the batch's base tree like a submit's."""
+    proj = c.execute("SELECT repo_root FROM projects WHERE id = ?", (b["project_id"],)).fetchone()
+    if proj is None or not b["base_commit"]:
+        return []
+    return cwd_problems(spec, Path(proj["repo_root"]), b["base_commit"])
+
+
 def amend(s: Store, batch_id: str, ops: list[dict], *, expect_version: int, actor: str = "human",
           reason: str = "amend") -> int:
     """Amend pending steps (Q3): version-checked against the batch, journalled in an
@@ -738,7 +790,7 @@ def amend(s: Store, batch_id: str, ops: list[dict], *, expect_version: int, acto
                 if "gates" in op:
                     spec = plans.from_dict({"plans": [{"slug": "x", "steps": [
                         {"instructions": "x", "gates": op["gates"]}]}]})
-                    probs = plans.check(spec)
+                    probs = plans.check(spec) + _amend_cwd_problems(c, b, spec)
                     problems += [f"step {op['step']}: {p}" for p in probs]
                     fields["gates"] = dumps([asdict(g) for g in spec.plans[0].steps[0].gates])
                 if fields and not problems:
@@ -750,7 +802,7 @@ def amend(s: Store, batch_id: str, ops: list[dict], *, expect_version: int, acto
                     problems.append(f"plan {op['plan']} is missing or shipped")
                     continue
                 spec = plans.from_dict({"plans": [{"slug": op["plan"], "steps": [op]}]})
-                probs = plans.check(spec)
+                probs = plans.check(spec) + _amend_cwd_problems(c, b, spec)
                 if probs:
                     problems += probs
                     continue
@@ -766,7 +818,7 @@ def amend(s: Store, batch_id: str, ops: list[dict], *, expect_version: int, acto
                 # A whole new plan, e.g. a driver repair plan (§2.5.7); it may name the step it
                 # repairs and sorts before every submitted plan.
                 spec = plans.from_dict({"plans": [{"slug": op["slug"], "steps": op["steps"]}]})
-                probs = plans.check(spec)
+                probs = plans.check(spec) + _amend_cwd_problems(c, b, spec)
                 if c.execute("SELECT 1 FROM plans WHERE batch_id = ? AND slug = ?",
                              (batch_id, op["slug"])).fetchone():
                     probs.append(f"plan {op['slug']} exists")

@@ -17,6 +17,7 @@ ilk2 JSON shape:
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shlex
 import shutil
@@ -150,10 +151,6 @@ def load_json(path: Path) -> BatchSpec:
 _FRONT = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 # '### Step N — title', or a bare '### Step N' (gh-resolve's live render, Oct 14; V1 accepts it).
 _STEP = re.compile(r"(?m)^### Step (\d+)(?:[ \t]*[—:-]+[ \t]*(.*?))?[ \t]*$")
-# A local_checks entry: `- command: <scalar>` with an optional `timeout:` line. The scalar is
-# double-quoted, single-quoted or plain (to the end of the line): gh-resolve's plans use all three.
-_CMD = re.compile(r"""-\s*command:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\n]+?))[ \t]*$"""
-                  r"""(?:\s*\n\s*timeout:\s*(\d+))?""", re.M)
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # A step declares local_checks: a YAML key line, or a key inside another fence (json)
 _DECLARES_CHECKS = re.compile(r"""(?m)^\s*local_checks:\s*$|"local_checks"\s*:""")
@@ -210,54 +207,195 @@ def _frontmatter(text: str) -> dict:
     return out
 
 
-def _block_gates(block: str) -> list[Gate] | None:
-    """Gates of one local_checks block, or None if any command does not split (bad quoting)."""
-    gates = []
-    for j, (dq, sq, plain, tmo) in enumerate(_CMD.findall(block)):
-        c = dq.replace('\\"', '"').replace("\\\\", "\\") if dq else sq.replace("''", "'") if sq else plain
+V1_CHECK_FIELDS = ("command", "cwd", "timeout")
+# A YAML list item that opens with a key, and the deeper-indented `key:` lines that continue it
+# A key: plain, or quoted / spaced before the colon (read so it can be refused, never skipped)
+_KEY = r"""(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|([A-Za-z_][\w-]*))([ \t]*):"""
+_BLOCK_SCALAR = re.compile(r"^[ \t]*[|>][+-]?[0-9]?[+-]?[ \t]*(?:#.*)?$")
+_ITEM = re.compile(rf"^([ \t]*)-[ \t]*{_KEY}(.*)$")
+_FIELD = re.compile(rf"^([ \t]*){_KEY}(.*)$")
+_SCALAR = re.compile(r"""[ \t]*(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\n]*?))[ \t]*$""")
+
+
+def _scalar(raw: str, comments: bool = True) -> str:
+    """A YAML scalar: double-quoted, single-quoted or plain (to the end of the line); gh-resolve's
+    plans use all three. A quoted scalar that does not close at the end of the line is read as
+    plain, as before (the bad-quoting case). A plain one loses a trailing ` # comment` unless
+    comments is False: a command keeps its text as it always has."""
+    m = _SCALAR.fullmatch(raw)
+    dq, sq, plain = m.groups() if m else (None, None, raw)
+    if dq is not None:
+        return dq.replace('\\"', '"').replace("\\\\", "\\")
+    if sq is not None:
+        return sq.replace("''", "'")
+    plain = (plain or "").strip()
+    return re.split(r"[ \t]#", plain, maxsplit=1)[0].strip() if comments else plain
+
+
+def safe_cwd(cwd: str) -> tuple[str | None, str | None]:
+    """(normalised cwd, None), or (None, why not) for a cwd that may leave the repository:
+    absolute, home-relative, a `..` part, a backslash, or empty. Symlinks are checked against
+    the batch base at submit (batches.cwd_problems)."""
+    if not cwd or not cwd.strip():
+        return None, "is empty"
+    if cwd.startswith(("/", "~")):
+        return None, "is not repository-relative"
+    if "\\" in cwd or "\0" in cwd:
+        return None, "contains a backslash or NUL"
+    if ".." in cwd.split("/"):
+        return None, "has a '..' part"
+    return posixpath.normpath(cwd), None
+
+
+def _keycol(m: re.Match) -> int:
+    """The column an _ITEM/_FIELD match's key starts at."""
+    return next(m.start(g) for g in (2, 3, 4) if m.group(g) is not None)
+
+
+def _key(m: re.Match) -> tuple[str, bool]:
+    """(key, written plainly) of an _ITEM/_FIELD match."""
+    dq, sq, plain, space = m.group(2), m.group(3), m.group(4), m.group(5)
+    return (dq or sq or plain), bool(plain) and not space
+
+
+def _items(block: str) -> tuple[list[tuple[int, list[tuple[str, bool, str]]]], list[tuple[int, str]]]:
+    """Key-opening list items of a block, [(line, [(key, plain, raw value), ...])], and the
+    check-field lines that belong to no item, [(line, key)]. A blank or comment line inside an
+    item is skipped; a field line indented deeper than the item's dash continues it; any other
+    line ends it. A check field at the dash's indent or shallower is not the item's: YAML would
+    not read it as one, and silently dropping it ran the check at the root with 600 s."""
+    lines = block.splitlines()
+    items, orphans, i = [], [], 0
+    while i < len(lines):
+        m = _ITEM.match(lines[i])
+        if not m:
+            f = _FIELD.match(lines[i])
+            if f and _key(f)[0] in V1_CHECK_FIELDS:
+                orphans.append((i + 1, _key(f)[0]))
+            i += 1
+            continue
+        indent, start = len(m.group(1).expandtabs()), i
+        fields = [(*_key(m), m.group(6))]
+        # A block scalar's (`|`, `>-`) content is every deeper line after its key: skipped
+        # here, so a field after it stays the item's; _block_gates refuses the command.
+        content = _keycol(m) if _BLOCK_SCALAR.match(m.group(6)) else None
+        i += 1
+        while i < len(lines):
+            ln = lines[i]
+            col = len(ln) - len(ln.lstrip())
+            if not ln.strip() or ln.lstrip().startswith("#") or (content is not None and col > content):
+                i += 1
+                continue
+            f = _FIELD.match(ln)
+            if not f or len(f.group(1).expandtabs()) <= indent:
+                break
+            fields.append((*_key(f), f.group(6)))
+            content = _keycol(f) if _BLOCK_SCALAR.match(f.group(6)) else None
+            i += 1
+        items.append((start + 1, fields))
+    return items, orphans
+
+
+def _block_gates(block: str) -> tuple[list[Gate] | None, list[str]]:
+    """(gates, problems) of one local_checks block. Gates is None if any command does not split
+    (bad quoting). A check item reads `command`, `cwd` and `timeout` (V1_CHECK_FIELDS, in any
+    order; ilk2#26); any other field, a repeated one, an unsafe cwd or a non-integer timeout is a
+    problem, never dropped: an ignored `cwd:` ran a workspace member's check at the root."""
+    gates, problems, unsplit = [], [], False
+    items, orphans = _items(block)
+    for line, k in orphans:
+        problems.append(f"local_checks line {line}: field {k!r} is not indented under a check item")
+    for line, fields in items:
+        keys = [k for k, _, _ in fields]
+        checkish = [k for k in keys if k in V1_CHECK_FIELDS]
+        odd = [k for k, plain, _ in fields if not plain and (k in V1_CHECK_FIELDS or "command" in keys)]
+        for k in dict.fromkeys(odd):
+            problems.append(f"local_checks line {line}: field key {k!r} must be written plainly "
+                            f"as `{k}:` (no quotes, no space before the colon)")
+        if not checkish:
+            continue  # a prose bullet, not a check
+        if odd:
+            continue  # reported above; not read as a check
+        if "command" not in keys:
+            problems.append(f"local_checks line {line}: a local check item has "
+                            f"{', '.join(dict.fromkeys(checkish))} but no command")
+            continue
+        j = len(gates) + int(unsplit)
+        where = f"local check {j + 1}"
+        for k in sorted({k for k in keys if keys.count(k) > 1}):
+            problems.append(f"{where}: duplicate field {k!r}")
+        for k in [k for k in dict.fromkeys(keys) if k not in V1_CHECK_FIELDS]:
+            problems.append(f"{where}: unsupported field {k!r} (a V1 local check reads only "
+                            f"{', '.join(V1_CHECK_FIELDS)})")
+        val = {k: v for k, _, v in fields}
+        if _BLOCK_SCALAR.match(val["command"]):
+            problems.append(f"local_checks line {line}: command is a YAML block scalar "
+                            f"({val['command'].strip()}), which a V1 local check cannot carry; "
+                            "write it on one line, or put the script in a file")
+            continue
+        c = _scalar(val["command"], comments=False)
         try:
             cmd = shlex.split(c)
         except ValueError:
-            return None
+            cmd = None
         env = {}
         while cmd and _ASSIGN.match(cmd[0]):  # leading VAR=value: the gate's env, not argv[0]
             k, _, v = cmd.pop(0).partition("=")
             env[k] = v
         if not cmd:
-            return None
+            unsplit = True
+            continue
+        cap = DEFAULT_GATE_CAP_S
+        if "timeout" in val:
+            t = _scalar(val["timeout"])
+            if re.fullmatch(r"\d+", t):
+                cap = int(t)
+            else:
+                problems.append(f"{where}: timeout {t!r} is not a whole number of seconds")
+        cwd = "."
+        if "cwd" in val:
+            raw = _scalar(val["cwd"])
+            cwd, why = safe_cwd(raw)
+            if why:
+                problems.append(f"{where}: cwd {raw!r} {why}")
+                cwd = "."
         adapter = adapter_for(cmd)
         # A V1 local check that is not a test runner is an exit-code acceptance check
-        gates.append(Gate(name=f"local-check-{j + 1}", adapter=adapter, command=cmd,
-                          cap_s=int(tmo) if tmo else DEFAULT_GATE_CAP_S,
-                          declares_tests=adapter != "shell", env=env, from_v1=True))
-    return gates
+        gates.append(Gate(name=f"local-check-{j + 1}", adapter=adapter, command=cmd, cwd=cwd,
+                          cap_s=cap, declares_tests=adapter != "shell", env=env, from_v1=True))
+    return (None if unsplit else gates), problems
 
 
-def _local_checks(sec: str) -> list[Gate]:
-    """A step's gates from its last local_checks block whose commands all parse. Some V1 plans
-    keep a broken block (unescaped quotes) followed by a corrected copy (gh-resolve 2026-10-02f);
-    the importer must neither crash on the first nor run both."""
+def _local_checks(sec: str) -> tuple[list[Gate], list[str]]:
+    """A step's gates from its last local_checks block whose commands all parse, and the
+    problems of every block. Some V1 plans keep a broken block (unescaped quotes) followed by a
+    corrected copy (gh-resolve 2026-10-02f); the importer must neither crash on the first nor
+    run both. A block with a field problem is reported even when a later block parses."""
     blocks = re.split(r"(?m)^\s*local_checks:\s*$", sec)[1:]
-    good = [g for g in (_block_gates(b.split("```")[0]) for b in blocks) if g is not None]
-    return good[-1] if good else []
+    read = [_block_gates(b.split("```")[0]) for b in blocks]
+    good = [g for g, _ in read if g is not None]
+    return (good[-1] if good else []), [p for _, ps in read for p in ps]
 
 
-def _frontmatter_checks(text: str) -> list[Gate]:
+def _frontmatter_checks(text: str) -> tuple[list[Gate], list[str]]:
     """The sub-plan's own `local_checks:` in its frontmatter. In V1 they apply to every step
     that declares none of its own (gh-resolve's live plans put all gates there, Oct 14)."""
     m = _FRONT.match(text)
     if not m:
-        return []
+        return [], []
     fm = m.group(1)
     k = re.search(r"(?m)^local_checks:[ \t]*$", fm)
     if not k:
-        return []
+        return [], []
     rest = fm[k.end():]
     end = re.search(r"(?m)^\S", rest)  # the next top-level key ends the block
-    gates = _block_gates(rest[: end.start()] if end else rest) or []
-    for g in gates:
+    gates, problems = _block_gates(rest[: end.start()] if end else rest)
+    f = _FIELD.match(rest[end.start():].split("\n", 1)[0]) if end else None
+    if f and _key(f)[0] in V1_CHECK_FIELDS:
+        problems.append(f"field {_key(f)[0]!r} after local_checks is not indented under a check item")
+    for g in gates or []:
         g.plan_wide = True
-    return gates
+    return gates or [], problems
 
 
 def parse_v1_subplan(text: str, slug: str | None = None) -> Plan:
@@ -275,12 +413,13 @@ def parse_v1_subplan(text: str, slug: str | None = None) -> Plan:
     else:
         heads = list(_STEP.finditer(body))
     preamble = body[: heads[0].start()] if heads else body
-    plan_gates = _frontmatter_checks(text)
-    steps, problems = [], []
+    plan_gates, fm_problems = _frontmatter_checks(text)
+    steps, problems = [], [f"frontmatter {p}" for p in fm_problems]
     for i, h in enumerate(heads):
         sec = body[h.end(): heads[i + 1].start() if i + 1 < len(heads) else len(body)]
         sec = re.split(r"(?m)^## ", sec)[0]
-        own = _local_checks(sec)
+        own, own_problems = _local_checks(sec)
+        problems += [f"step {h.group(1)}: {p}" for p in own_problems]
         if not own and _DECLARES_CHECKS.search(sec):
             # V1 preflight AC5. Without this the plan-wide checks ran in its place, silently.
             problems.append(f"step {h.group(1)}: declares local_checks that cannot be parsed "
@@ -444,6 +583,9 @@ def check(spec: BatchSpec, root: Path | None = None, path_dirs: list[str] | None
                 if g.declares_tests and g.adapter == "shell":
                     problems.append(f"{where}: gate {g.name}: a test gate cannot use the shell "
                                     "adapter (no test ids; set declares_tests false for lint/build)")
+                _, why = safe_cwd(g.cwd)
+                if why:
+                    problems.append(f"{where}: gate {g.name}: cwd {g.cwd!r} {why}")
                 if not g.command:
                     problems.append(f"{where}: gate {g.name}: empty command")
                 elif path_dirs is not None and root is not None:
