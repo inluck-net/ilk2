@@ -337,8 +337,11 @@ def open_dirs(root: Path) -> None:
             continue
         try:
             os.chmod(d, stat.S_IMODE(st.st_mode) | 0o700)
+            again = os.lstat(d)
         except OSError:
-            pass
+            continue
+        if (again.st_ino, again.st_dev) != (st.st_ino, st.st_dev) or not stat.S_ISDIR(again.st_mode):
+            continue  # replaced (e.g. by a symlink) since the lstat: never walk into it
         try:
             stack.extend(os.path.join(d, e) for e in os.listdir(d))
         except OSError:
