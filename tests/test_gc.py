@@ -339,10 +339,19 @@ def test_a_run_dir_with_read_only_dirs_inside_still_goes(ilk, tmp_path):
     outside.mkdir()
     (outside / "f").write_text("x")
     outside.chmod(0o555)
-    (ro / "link").symlink_to(outside)                  # chmod -R must not follow it
+    (ro / "link").symlink_to(outside)                  # never followed
+    shared = tmp_path / "shared-object"                 # a hard link's mode is shared
+    shared.write_text("x")
+    shared.chmod(0o444)
+    os.link(shared, ro / "object")
+    locked = d / "a-1" / "tmp" / "locked"                # 0400: rm cannot even enter it
+    locked.mkdir()
+    (locked / "f").write_text("x")
+    locked.chmod(0o400)
     ro.chmod(0o555)
     try:
         assert gc.remove(d) and not d.exists()
         assert outside.stat().st_mode & 0o777 == 0o555
+        assert shared.stat().st_mode & 0o777 == 0o444    # nothing outside data changed
     finally:
         outside.chmod(0o755)

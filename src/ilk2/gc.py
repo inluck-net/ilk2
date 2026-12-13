@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -310,8 +311,8 @@ def remove(p: Path) -> bool:
         if not p.exists() or attempt == 2:
             break
         # Read-only dirs inside (a test's toolkit snapshot under an attempt's tmp: chad-mbp,
-        # Dec 13, 2 of 902 runs) make rm fail with EACCES. chmod -R does not follow symlinks.
-        subprocess.run(["chmod", "-R", "u+w", "--", str(p)], capture_output=True, timeout=600)
+        # Dec 13, 2 of 902 runs) make rm fail with EACCES.
+        open_dirs(p)
     for g in gitdirs:
         try:
             subprocess.run(["git", f"--git-dir={g}", "worktree", "prune"], capture_output=True,
@@ -319,6 +320,29 @@ def remove(p: Path) -> bool:
         except subprocess.TimeoutExpired:
             pass
     return not p.exists()
+
+
+def open_dirs(root: Path) -> None:
+    """u+rwx on every real directory under root, which is all rm needs. Directories only: a
+    file's mode is shared by its hard links, which can live outside ~/.ilk2/data (a local git
+    clone's objects, uv's cache). lstat, so a symlink is never followed (review of #32)."""
+    stack = [str(root)]
+    while stack:
+        d = stack.pop()
+        try:
+            st = os.lstat(d)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        try:
+            os.chmod(d, stat.S_IMODE(st.st_mode) | 0o700)
+        except OSError:
+            pass
+        try:
+            stack.extend(os.path.join(d, e) for e in os.listdir(d))
+        except OSError:
+            pass
 
 
 def still_removable(s: Store, it: Item) -> str | None:
