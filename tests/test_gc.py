@@ -326,3 +326,32 @@ def test_cli_refuses_a_threshold_below_a_day_or_unreadable(ilk, capsys):
     from ilk2 import cli
     assert cli.main(["gc", "--older-than", "1w"]) == 2
     assert cli.main(["gc", "--older-than", "2h", "--apply"]) == 2
+
+
+def test_a_run_dir_with_read_only_dirs_inside_still_goes(ilk, tmp_path):
+    # chad-mbp, Dec 13: 2 of 902 run dirs held a test's read-only toolkit snapshot, and rm -rf
+    # left them ("still present after rm")
+    d = paths.data() / "runs" / "r-readonly0000"
+    ro = d / "a-1" / "tmp" / "snapshot" / "skills"
+    ro.mkdir(parents=True)
+    (ro / "SKILL.md").write_text("x")
+    outside = tmp_path / "outside-ro"
+    outside.mkdir()
+    (outside / "f").write_text("x")
+    outside.chmod(0o555)
+    (ro / "link").symlink_to(outside)                  # never followed
+    shared = tmp_path / "shared-object"                 # a hard link's mode is shared
+    shared.write_text("x")
+    shared.chmod(0o444)
+    os.link(shared, ro / "object")
+    locked = d / "a-1" / "tmp" / "locked"                # 0400: rm cannot even enter it
+    locked.mkdir()
+    (locked / "f").write_text("x")
+    locked.chmod(0o400)
+    ro.chmod(0o555)
+    try:
+        assert gc.remove(d) and not d.exists()
+        assert outside.stat().st_mode & 0o777 == 0o555
+        assert shared.stat().st_mode & 0o777 == 0o444    # nothing outside data changed
+    finally:
+        outside.chmod(0o755)
