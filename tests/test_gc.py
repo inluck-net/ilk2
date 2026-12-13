@@ -159,6 +159,28 @@ def test_a_worktree_with_commits_on_no_remote_stays_unless_its_pr_is_merged(ilk,
     assert str(root) in _paths(gc.plan(ilk.s))                        # pushed: it goes
 
 
+def test_a_lane_worktree_is_judged_by_its_own_branch(ilk, monkeypatch):
+    # lane branches are `<batch branch>--<slug>` on one lineage and `<batch id>--<slug>` on the
+    # installed one (runs.lane_names): the PR is looked up by the branch the worktree has
+    _pushed_repo(ilk)
+    bid, _, _ = _batch_with_run(ilk)
+    lane = gitops.add_worktree(ilk.repo, paths.worktrees() / f"{bid}.p", "main",
+                               branch=f"{bid}--p")
+    (lane / "x.txt").write_text("x\n")
+    ilk.git(lane, "add", "x.txt")
+    ilk.git(lane, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "lane")
+    batches.cancel(ilk.s, bid, "human")
+    _age(ilk, bid, 8 * DAY)
+    seen = []
+    monkeypatch.setattr(gc, "pr_state", lambda repo, branch, url: seen.append(branch))
+    pl = gc.plan(ilk.s)
+    assert [k.reason for k in pl.kept if k.path == str(lane)] == ["unpushed"]
+    assert f"{bid}--p" in seen
+    pl = gc.plan(ilk.s)
+    gc.apply(ilk.s, pl)
+    assert lane.exists()
+
+
 def test_a_held_root_lease_or_open_delivery_keeps_the_root(ilk):
     _pushed_repo(ilk)
     bid, _, _ = _batch_with_run(ilk)
@@ -250,3 +272,57 @@ def test_cli_gc_is_a_dry_run_unless_apply(ilk, capsys):
     out = capsys.readouterr().out
     assert f"deleted {n} runs" in out and not run.exists()
     assert cli.parse_age("36h") == 36 * 3600 and cli.parse_age("90") == 90
+
+
+def test_apply_checks_again_a_root_a_new_batch_took_after_the_plan(ilk):
+    # review of #31: a rework submit reuses a finished root (batches.submit, existing branch)
+    # while a long pass deletes run dirs; apply must not then delete the new batch's root
+    _pushed_repo(ilk)
+    bid, _, _ = _batch_with_run(ilk)
+    root = Path(ilk.s.get("batches", bid)["execution_root"])
+    batches.cancel(ilk.s, bid, "human")
+    _age(ilk, bid, 8 * DAY)
+    pl = gc.plan(ilk.s)
+    assert str(root) in _paths(pl)
+    with ilk.s.tx() as c:
+        c.execute("INSERT INTO batches (id, project_id, base_commit, branch, execution_root, "
+                  "status, snapshot, originals, created_at) SELECT 'b-rework', project_id, "
+                  "base_commit, branch, execution_root, 'queued', snapshot, originals, ? FROM "
+                  "batches WHERE id = ?", (clock.wall(), bid))
+    res = gc.apply(ilk.s, pl)
+    assert root.exists() and "worktree" not in res["removed"]
+    assert res["kept_by_reason"].get("root-shared") == 1
+
+
+def test_a_partly_removed_root_stays_reclaimed(ilk, monkeypatch):
+    # as supervisor._gc_root: a root whose .git is gone is never handed back to a consumer
+    _pushed_repo(ilk)
+    bid, _, _ = _batch_with_run(ilk)
+    root = Path(ilk.s.get("batches", bid)["execution_root"])
+    batches.cancel(ilk.s, bid, "human")
+    _age(ilk, bid, 8 * DAY)
+    with ilk.s.tx() as c:
+        c.execute("INSERT OR REPLACE INTO root_leases (root, holder, owner, generation, "
+                  "updated_at) VALUES (?, 'released', 'gh', 3, 0)", (str(root),))
+    real = gc.remove
+
+    def intact_fail(p):
+        return False if p == root else real(p)
+    monkeypatch.setattr(gc, "remove", intact_fail)
+    res = gc.apply(ilk.s, gc.plan(ilk.s))
+    assert res["failed"] and lease.get(ilk.s, str(root))["holder"] == "released"   # given back
+
+    def partial_fail(p):
+        if p == root:
+            (root / ".git").unlink()
+            return False
+        return real(p)
+    monkeypatch.setattr(gc, "remove", partial_fail)
+    res = gc.apply(ilk.s, gc.plan(ilk.s))
+    assert res["failed"] and lease.get(ilk.s, str(root))["holder"] == "reclaimed"  # kept
+
+
+def test_cli_refuses_a_threshold_below_a_day_or_unreadable(ilk, capsys):
+    from ilk2 import cli
+    assert cli.main(["gc", "--older-than", "1w"]) == 2
+    assert cli.main(["gc", "--older-than", "2h", "--apply"]) == 2

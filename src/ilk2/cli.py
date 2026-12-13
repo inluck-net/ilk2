@@ -805,7 +805,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2 if a.op == "off" and a.apply and not out.get("applied") else 0
         elif a.cmd == "gc":
             from . import gc as gc_mod
-            older = parse_age(a.older_than)
+            try:
+                older = parse_age(a.older_than)
+            except ValueError as e:
+                print(f"ilk2 gc: bad --older-than {a.older_than!r}: {e}", file=sys.stderr)
+                return 2
+            if older < 86400:  # judgment call: below a day, live postmortems lose their logs
+                print("ilk2 gc: --older-than must be at least 1d", file=sys.stderr)
+                return 2
             pl = gc_mod.plan(s, older)
             result = gc_mod.apply(s, pl) if a.apply else None
             if a.json:

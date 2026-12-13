@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import clock, lease, paths
-from .store import TERMINAL, Store
+from .store import TERMINAL, Conflict, Store
 
 DEFAULT_OLDER_THAN = 7 * 24 * 3600  # judgment call (Chad's session, Dec 13): a week for postmortems
 TEMP_PREFIXES = ("preflight-", "rsi-land-")   # tempfile dirs a crashed process left
@@ -65,7 +65,10 @@ class Plan:
 
 def size(p: Path) -> int:
     """Bytes on disk (du -sk; a 100 GB tree in a few seconds, no Python walk)."""
-    r = subprocess.run(["du", "-sk", str(p)], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["du", "-sk", str(p)], capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        return 0
     try:
         return int(r.stdout.split()[0]) * 1024
     except (IndexError, ValueError):
@@ -94,7 +97,11 @@ def _children(d: Path) -> list[Path]:
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    try:
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+                              timeout=120)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "timeout")
 
 
 def unpushed(wt: Path) -> int | None:
@@ -133,7 +140,11 @@ def _keep_unpushed(s: Store, it: Item, repo: Path | None) -> Kept | None:
     if it.batch_id:
         row = s.one("SELECT pr_url FROM deliveries WHERE id = ?", it.batch_id)
         url = row["pr_url"] if row else None
-    state = pr_state(repo or wt, it.branch, url)
+    # The worktree's own branch when it has one: lane branches are named differently across
+    # lineages (`<batch branch>--<slug>` or `<batch id>--<slug>`); a finished root is detached.
+    r = _git(wt, "symbolic-ref", "-q", "--short", "HEAD")
+    branch = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else it.branch
+    state = pr_state(repo or wt, branch, url)
     if state in ("MERGED", "CLOSED"):
         return None
     what = "unreadable" if n is None else f"{n} commit(s) on no remote"
@@ -250,6 +261,8 @@ def plan(s: Store, older_than: float = DEFAULT_OLDER_THAN, now: float | None = N
             else:
                 out.kept.append(Kept(str(d), "too-new", "planner session"))
 
+    order = {"worktree": 0, "diag": 1, "run": 2, "planner": 3, "orphan": 4}
+    out.remove.sort(key=lambda i: order.get(i.kind, 9))
     if sizes:
         for it in out.remove:
             it.bytes = size(Path(it.path))
@@ -278,9 +291,10 @@ def _worktree_gitdirs(d: Path) -> set[str]:
     cands = [d] + _children(d) + [g for c in _children(d) for g in _children(c)]
     for w in cands:
         if (w / ".git").is_file():
-            r = _git(w, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            # no --path-format (git 2.31+): a relative answer is relative to the worktree
+            r = _git(w, "rev-parse", "--git-common-dir")
             if r.returncode == 0 and r.stdout.strip():
-                found.add(r.stdout.strip())
+                found.add(os.path.normpath(os.path.join(w, r.stdout.strip())))
     return found
 
 
@@ -288,10 +302,43 @@ def remove(p: Path) -> bool:
     if p.is_symlink() or not _inside_data(p):
         raise ValueError(f"refusing to remove {p}: not inside {paths.data()}")
     gitdirs = _worktree_gitdirs(p)
-    subprocess.run(["/bin/rm", "-rf", "--", str(p)], capture_output=True)
+    try:
+        subprocess.run(["/bin/rm", "-rf", "--", str(p)], capture_output=True, timeout=1800)
+    except subprocess.TimeoutExpired:
+        pass  # what it removed stays removed; the next pass finishes
     for g in gitdirs:
-        subprocess.run(["git", f"--git-dir={g}", "worktree", "prune"], capture_output=True)
+        try:
+            subprocess.run(["git", f"--git-dir={g}", "worktree", "prune"], capture_output=True,
+                           timeout=120)
+        except subprocess.TimeoutExpired:
+            pass
     return not p.exists()
+
+
+def still_removable(s: Store, it: Item) -> str | None:
+    """The plan's checks again, just before removing: a pass over ~90 GB takes minutes, and a
+    rework submit can reuse a finished root meanwhile (batches.submit, existing branch)."""
+    if it.run_id:
+        r = s.one("SELECT status FROM runs WHERE id = ?", it.run_id)
+        if r and r["status"] not in TERMINAL["runs"]:
+            return "run-not-ended"
+    if not it.batch_id:
+        return None
+    b = s.one("SELECT status, execution_root FROM batches WHERE id = ?", it.batch_id)
+    if b is None:
+        return None
+    if b["status"] not in TERMINAL["batches"]:
+        return f"batch-{b['status']}"
+    if s.one("SELECT 1 FROM runs WHERE batch_id = ? AND status NOT IN ('ended')", it.batch_id):
+        return "run-not-ended"
+    if it.kind == "worktree":
+        if s.one("SELECT 1 FROM deliveries WHERE id = ? AND status IN ('owed', 'claimed', "
+                 "'failed')", it.batch_id):
+            return "open-delivery"
+        if s.one(f"SELECT 1 FROM batches WHERE execution_root = ? AND status NOT IN "
+                 f"({', '.join('?' * len(DONE_BATCH))})", it.path, *DONE_BATCH):
+            return "root-shared"
+    return None
 
 
 def apply(s: Store, pl: Plan) -> dict:
@@ -303,8 +350,12 @@ def apply(s: Store, pl: Plan) -> dict:
         p = Path(it.path)
         if not p.exists():
             continue
+        why = still_removable(s, it)
+        if why:
+            pl.kept.append(Kept(it.path, why, "changed during gc"))
+            continue
         claim = None
-        if it.root:
+        if it.root or lease.get(s, it.path):
             claim = lease.gc_claim(s, it.path) if lease.get(s, it.path) else 0
             if claim is None:  # a consumer acquired it since the plan
                 pl.kept.append(Kept(it.path, "root-lease", "acquired during gc"))
@@ -315,8 +366,13 @@ def apply(s: Store, pl: Plan) -> dict:
             ok = False
             failed.append({"path": it.path, "error": str(e)[:300]})
         if not ok:
-            if claim:
-                lease.gc_unclaim(s, it.path, claim)
+            # As the hourly pass (supervisor._gc_root): a root whose .git is gone is partly
+            # removed and stays reclaimed, never handed back to a consumer.
+            if claim and (p / ".git").exists():
+                try:
+                    lease.gc_unclaim(s, it.path, claim)
+                except Conflict:
+                    pass  # the hourly pass holds or finished the same claim
             if not failed or failed[-1]["path"] != it.path:
                 failed.append({"path": it.path, "error": "still present after rm"})
             continue
