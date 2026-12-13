@@ -152,11 +152,16 @@ def test_install_writes_and_enables_systemd_units_on_linux(ilk, linux, monkeypat
     assert "ILK2_KICKSTART_CMD" not in hs  # health's Linux default restarts the unit
     tm = (tmp_path / "units" / release.HEALTH_TIMER).read_text()
     assert "OnUnitActiveSec=60" in tm and "WantedBy=timers.target" in tm  # StartInterval 60
+    gs = (tmp_path / "units" / release.GC_UNIT).read_text()
+    assert f"ExecStart={py} -m ilk2 gc --apply" in gs and "Type=oneshot" in gs
+    gt = (tmp_path / "units" / release.GC_TIMER).read_text()
+    assert "OnCalendar=*-*-* 04:17:00" in gt and "WantedBy=timers.target" in gt  # once a day
     assert calls == [("daemon-reload",), ("enable", "--now", release.SUPERVISOR_UNIT,
-                                          release.HEALTH_TIMER)]
+                                          release.HEALTH_TIMER, release.GC_TIMER)]
     assert sorted(out["agents"]) == sorted(str(tmp_path / "units" / n) for n in
                                            (release.SUPERVISOR_UNIT, release.HEALTH_UNIT,
-                                            release.HEALTH_TIMER))
+                                            release.HEALTH_TIMER, release.GC_UNIT,
+                                            release.GC_TIMER))
 
 
 def test_install_without_load_starts_nothing_on_linux(ilk, linux, monkeypatch, tmp_path):
@@ -169,14 +174,16 @@ def test_install_without_load_starts_nothing_on_linux(ilk, linux, monkeypatch, t
 def test_uninstall_disables_and_removes_the_units_on_linux(ilk, linux, monkeypatch, tmp_path):
     units = tmp_path / "units"
     units.mkdir()
-    for n in (release.SUPERVISOR_UNIT, release.HEALTH_UNIT, release.HEALTH_TIMER):
+    for n in (release.SUPERVISOR_UNIT, release.HEALTH_UNIT, release.HEALTH_TIMER,
+              release.GC_UNIT, release.GC_TIMER):
         (units / n).write_text("x")
     monkeypatch.setattr(release, "UNITS", units)
     calls = []
     monkeypatch.setattr(release, "_systemctl", lambda *a, check=True: calls.append(a))
     release.uninstall()
     assert list(units.iterdir()) == []
-    assert calls[0] == ("disable", "--now", release.SUPERVISOR_UNIT, release.HEALTH_TIMER)
+    assert calls[0] == ("disable", "--now", release.SUPERVISOR_UNIT, release.HEALTH_TIMER,
+                        release.GC_TIMER)
 
 
 # -- doctor: launchctl print -> systemctl --user is-active ------------------------------------
@@ -194,6 +201,7 @@ def test_doctor_reads_systemd_units_on_linux(ilk, linux, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert f"systemd {release.SUPERVISOR_UNIT}: active" in out
     assert f"systemd {release.HEALTH_TIMER}: active" in out
+    assert f"systemd {release.GC_TIMER}: active" in out
     assert "launchd" not in out and "systemctl" in seen
 
 

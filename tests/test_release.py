@@ -68,6 +68,11 @@ def test_build_and_install_without_launchd(ilk, monkeypatch, tmp_path):
     assert sup["ProgramArguments"][0].startswith(str(release.current()))
     hl = plistlib.loads((tmp_path / "agents" / f"{release.HEALTH}.plist").read_bytes())
     assert hl["StartInterval"] == 60 and "KeepAlive" not in hl
+    gc = plistlib.loads((tmp_path / "agents" / f"{release.GC}.plist").read_bytes())
+    assert gc["ProgramArguments"][1:] == ["-m", "ilk2", "gc", "--apply"]
+    # daily, and not at load: a first install is followed by a dry run a human reads
+    assert gc["StartCalendarInterval"] == {"Hour": 4, "Minute": 17} and gc["RunAtLoad"] is False
+    assert "StartInterval" not in gc and "KeepAlive" not in gc
     assert info["current"] == str(rel)
 
 

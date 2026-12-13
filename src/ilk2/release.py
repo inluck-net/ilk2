@@ -26,6 +26,10 @@ from . import __version__, clock, paths
 
 SUPERVISOR = "net.inluck.ilk2.supervisor"
 HEALTH = "net.inluck.ilk2.health"
+# `ilk2 gc --apply` once a day (docs/02 §2.7; Chad, Dec 13). Not at load: a first install is
+# followed by a dry run read by a human, and launchd runs a calendar job missed in sleep at wake.
+GC = "net.inluck.ilk2.gc"
+GC_AT = {"Hour": 4, "Minute": 17}  # judgment call: a quiet hour on both hosts' clocks
 AGENTS = Path.home() / "Library" / "LaunchAgents"
 # Linux (fleet c on WSL2, Chad Dec 8): systemd user units are the launchd jobs' twins.
 # The supervisor service restarts always (KeepAlive); the health service runs from a 60 s timer
@@ -33,6 +37,8 @@ AGENTS = Path.home() / "Library" / "LaunchAgents"
 SUPERVISOR_UNIT = "ilk2-supervisor.service"
 HEALTH_UNIT = "ilk2-health.service"
 HEALTH_TIMER = "ilk2-health.timer"
+GC_UNIT = "ilk2-gc.service"
+GC_TIMER = "ilk2-gc.timer"
 UNITS = Path.home() / ".config" / "systemd" / "user"
 
 
@@ -144,15 +150,17 @@ def launchd_path() -> str:
     return ":".join(dirs + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
 
 
-def plist(label: str, args: list[str], keepalive: bool) -> dict:
+def plist(label: str, args: list[str], keepalive: bool, calendar: dict | None = None) -> dict:
     log = str(paths.logs() / f"{label.rsplit('.', 1)[-1]}.log")
-    d = {"Label": label, "ProgramArguments": args, "RunAtLoad": True,
+    d = {"Label": label, "ProgramArguments": args, "RunAtLoad": calendar is None,
          "StandardOutPath": log, "StandardErrorPath": log,
          "EnvironmentVariables": {"PATH": launchd_path()}}
     if os.environ.get("ILK2_HOME"):
         d["EnvironmentVariables"]["ILK2_HOME"] = os.environ["ILK2_HOME"]
     if keepalive:
         d["KeepAlive"] = True
+    elif calendar:
+        d["StartCalendarInterval"] = calendar
     else:
         d["StartInterval"] = 60
     return d
@@ -185,6 +193,11 @@ def units(py: str) -> dict[str, str]:
                                  "StartInterval 60)", "", "[Timer]", "OnBootSec=60",
                                  "OnUnitActiveSec=60", "AccuracySec=5", "", "[Install]",
                                  "WantedBy=timers.target", ""]),
+        GC_UNIT: service("ilk2 gc (docs/02 §2.7)", "gc --apply", "gc", ["Type=oneshot"]),
+        GC_TIMER: "\n".join(["[Unit]", "Description=ilk2 gc once a day (launchd twin: "
+                             "StartCalendarInterval)", "", "[Timer]",
+                             f"OnCalendar=*-*-* {GC_AT['Hour']:02d}:{GC_AT['Minute']:02d}:00",
+                             "Persistent=true", "", "[Install]", "WantedBy=timers.target", ""]),
     }
 
 
@@ -208,10 +221,11 @@ def install(version: str, load: bool = True) -> dict:
         return _install_units(rel, py, load)
     AGENTS.mkdir(parents=True, exist_ok=True)
     out = {"current": str(rel), "agents": []}
-    for label, args, keep in ((SUPERVISOR, [py, "-m", "ilk2", "supervise"], True),
-                              (HEALTH, [py, "-m", "ilk2", "health"], False)):
+    for label, args, keep, cal in ((SUPERVISOR, [py, "-m", "ilk2", "supervise"], True, None),
+                                   (HEALTH, [py, "-m", "ilk2", "health"], False, None),
+                                   (GC, [py, "-m", "ilk2", "gc", "--apply"], False, GC_AT)):
         p = AGENTS / f"{label}.plist"
-        p.write_bytes(plistlib.dumps(plist(label, args, keep)))
+        p.write_bytes(plistlib.dumps(plist(label, args, keep, cal)))
         out["agents"].append(str(p))
         if load:
             uid = os.getuid()
@@ -235,7 +249,7 @@ def _install_units(rel: Path, py: str, load: bool) -> dict:
         out["agents"].append(str(p))
     if load:
         _systemctl("daemon-reload")
-        _systemctl("enable", "--now", SUPERVISOR_UNIT, HEALTH_TIMER)
+        _systemctl("enable", "--now", SUPERVISOR_UNIT, HEALTH_TIMER, GC_TIMER)
     return out
 
 
@@ -280,13 +294,13 @@ def upgrade(version: str) -> dict:
 
 def uninstall() -> None:
     if on_linux():
-        _systemctl("disable", "--now", SUPERVISOR_UNIT, HEALTH_TIMER, check=False)
-        for name in (SUPERVISOR_UNIT, HEALTH_UNIT, HEALTH_TIMER):
+        _systemctl("disable", "--now", SUPERVISOR_UNIT, HEALTH_TIMER, GC_TIMER, check=False)
+        for name in (SUPERVISOR_UNIT, HEALTH_UNIT, HEALTH_TIMER, GC_UNIT, GC_TIMER):
             (UNITS / name).unlink(missing_ok=True)
         _systemctl("daemon-reload", check=False)
         return
     uid = os.getuid()
-    for label in (SUPERVISOR, HEALTH):
+    for label in (SUPERVISOR, HEALTH, GC):
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
         (AGENTS / f"{label}.plist").unlink(missing_ok=True)
 
