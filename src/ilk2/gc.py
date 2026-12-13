@@ -302,10 +302,16 @@ def remove(p: Path) -> bool:
     if p.is_symlink() or not _inside_data(p):
         raise ValueError(f"refusing to remove {p}: not inside {paths.data()}")
     gitdirs = _worktree_gitdirs(p)
-    try:
-        subprocess.run(["/bin/rm", "-rf", "--", str(p)], capture_output=True, timeout=1800)
-    except subprocess.TimeoutExpired:
-        pass  # what it removed stays removed; the next pass finishes
+    for attempt in (1, 2):
+        try:
+            subprocess.run(["/bin/rm", "-rf", "--", str(p)], capture_output=True, timeout=1800)
+        except subprocess.TimeoutExpired:
+            break  # what it removed stays removed; the next pass finishes
+        if not p.exists() or attempt == 2:
+            break
+        # Read-only dirs inside (a test's toolkit snapshot under an attempt's tmp: chad-mbp,
+        # Dec 13, 2 of 902 runs) make rm fail with EACCES. chmod -R does not follow symlinks.
+        subprocess.run(["chmod", "-R", "u+w", "--", str(p)], capture_output=True, timeout=600)
     for g in gitdirs:
         try:
             subprocess.run(["git", f"--git-dir={g}", "worktree", "prune"], capture_output=True,
