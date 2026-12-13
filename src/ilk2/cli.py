@@ -135,12 +135,12 @@ def doctor() -> int:
     cur = release.current()
     print(f"release: {os.path.realpath(cur) if cur.exists() else 'none installed'}")
     if release.on_linux():
-        for unit in (release.SUPERVISOR_UNIT, release.HEALTH_TIMER):
+        for unit in (release.SUPERVISOR_UNIT, release.HEALTH_TIMER, release.GC_TIMER):
             r = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True,
                                text=True)
             print(f"systemd {unit}: {r.stdout.strip() or 'unknown'}")
     else:
-        for label in (release.SUPERVISOR, release.HEALTH):
+        for label in (release.SUPERVISOR, release.HEALTH, release.GC):
             r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True)
             print(f"launchd {label}: {'loaded' if r.returncode == 0 else 'not loaded'}")
     row = s.one("SELECT * FROM supervisor WHERE id = 1")
@@ -158,6 +158,15 @@ def doctor() -> int:
     else:
         ok = False
         print("worker template: missing")
+    from . import gc as gc_mod
+    g = gc_mod.last(s)
+    if g:
+        gage = clock.wall() - g.get("at", 0)
+        ok &= gage < 3 * 86400  # judgment call: a daily job missing 3 days is broken
+        print(f"gc: last --apply {gage / 3600:.0f}h ago, freed {gc_mod.gb(g.get('bytes', 0))}, "
+              f"{len(g.get('failed') or [])} failed, kept {g.get('kept', 0)}")
+    else:
+        print("gc: never applied (ilk2 gc --apply; the daily job runs it)")
     print(f"needs_human open: {len(s.open_human_rows())}")
     from . import batches
     from .supervisor import HOST_BUDGET, host_config
@@ -177,6 +186,17 @@ def doctor() -> int:
               + (f", reserve {c.reserve}" if c.reserve else ""))
     s.close()
     return 0 if ok else 1
+
+
+def parse_age(text: str) -> float:
+    """`7d`, `36h`, `90m`, `600s` or plain seconds, as seconds."""
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    text = text.strip().lower()
+    n, unit = (text[:-1], text[-1]) if text and text[-1] in units else (text, "s")
+    value = float(n) * units[unit]
+    if value < 0:
+        raise ValueError(f"negative age: {text}")
+    return value
 
 
 def shadow_problem(clone: str, of: str) -> str | None:
@@ -363,6 +383,14 @@ def main(argv: list[str] | None = None) -> int:
     dc = sub.add_parser("doctor")
     dc.add_argument("--hosts", default="", help="other hosts (comma-separated ssh names) to compare releases with")
     sub.add_parser("xbar")
+
+    gp = sub.add_parser("gc", help="remove what finished batches, crashes and planners left under "
+                        "~/.ilk2/data (docs/02 §2.7); a dry run unless --apply")
+    gp.add_argument("--apply", action="store_true", help="delete (default: list only)")
+    gp.add_argument("--older-than", default="7d",
+                    help="age threshold: N[d|h|m|s] (default 7d)")
+    gp.add_argument("--verbose", action="store_true", help="list every path")
+    gp.add_argument("--json", action="store_true")
 
     rp = sub.add_parser("report")
     rp.add_argument("--json", action="store_true")
@@ -775,6 +803,23 @@ def main(argv: list[str] | None = None) -> int:
                                        "by": os.environ.get("USER", "")})
             _out(out, True)
             return 2 if a.op == "off" and a.apply and not out.get("applied") else 0
+        elif a.cmd == "gc":
+            from . import gc as gc_mod
+            try:
+                older = parse_age(a.older_than)
+            except ValueError as e:
+                print(f"ilk2 gc: bad --older-than {a.older_than!r}: {e}", file=sys.stderr)
+                return 2
+            if older < 86400:  # judgment call: below a day, live postmortems lose their logs
+                print("ilk2 gc: --older-than must be at least 1d", file=sys.stderr)
+                return 2
+            pl = gc_mod.plan(s, older)
+            result = gc_mod.apply(s, pl) if a.apply else None
+            if a.json:
+                _out(gc_mod.as_json(pl, result), True)
+            else:
+                print(gc_mod.report(pl, result, a.verbose))
+            return 1 if result and result["failed"] else 0
         elif a.cmd == "report":
             from . import report as report_mod
             if a.batch:
